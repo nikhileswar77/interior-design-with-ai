@@ -26,13 +26,21 @@ export class PhotoJobRequestError extends Error {
   status: number;
   code: string;
   retryable: boolean;
+  upstreamStatus?: number;
 
-  constructor(message: string, status = 0, code = 'network_error', retryable = true) {
+  constructor(
+    message: string,
+    status = 0,
+    code = 'network_error',
+    retryable = true,
+    upstreamStatus?: number
+  ) {
     super(message);
     this.name = 'PhotoJobRequestError';
     this.status = status;
     this.code = code;
     this.retryable = retryable;
+    this.upstreamStatus = upstreamStatus;
   }
 }
 
@@ -129,13 +137,33 @@ async function fetchJsonWithTimeout<T>(
           : res.status >= 500 || res.status === 429
             ? 'transient_http'
             : `http_${res.status}`;
+      const upstreamStatus =
+        typeof parsed?.upstreamStatus === 'number' ? parsed.upstreamStatus : undefined;
+      const nonRetryable =
+        code === 'quota_exhausted' ||
+        code === 'missing_key' ||
+        code === 'invalid_key' ||
+        code === 'permission_denied' ||
+        code === 'bad_request' ||
+        code === 'model_not_found' ||
+        res.status === 400 ||
+        res.status === 401 ||
+        res.status === 403 ||
+        res.status === 404 ||
+        res.status === 413;
       const retryable =
-        code === 'upstream_error' ||
-        code === 'transient_http' ||
-        res.status === 502 ||
-        res.status === 503 ||
-        res.status === 504;
-      throw new PhotoJobRequestError(serverMessage, res.status, code, retryable);
+        !nonRetryable &&
+        (code === 'timeout' ||
+          code === 'rate_limited' ||
+          code === 'invalid_response' ||
+          code === 'upstream_error' ||
+          code === 'transient_http' ||
+          res.status === 408 ||
+          res.status === 500 ||
+          res.status === 502 ||
+          res.status === 503 ||
+          res.status === 504);
+      throw new PhotoJobRequestError(serverMessage, res.status, code, retryable, upstreamStatus);
     }
 
     if (parsed === null) {

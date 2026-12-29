@@ -47,8 +47,8 @@ import type {
   MeasurementUnit,
   PhotoDetectedOpening,
   PhotoDesignRequirements,
-  PhotoGenerateStage,
   PhotoJobSnapshot,
+  PhotoJobStage,
   PhotoRoomAnalysis,
   PhotoTo3DResult,
   PhotoUploadItem,
@@ -100,13 +100,48 @@ function formatMs(ms?: number): string {
   return `${Math.max(1, Math.round(ms))}ms`;
 }
 
-const PROGRESSIVE_STAGES: { id: PhotoGenerateStage; label: string }[] = [
-  { id: 'dimensions_architecture', label: 'Dimensions & shell' },
-  { id: 'shell_surfaces', label: 'Floor, walls & ceiling' },
-  { id: 'openings', label: 'Doors & windows' },
-  { id: 'furniture', label: 'Furniture placement' },
-  { id: 'finishing', label: 'Materials, lighting & decor' },
+const PIPELINE_STAGES: { id: PhotoJobStage; label: string }[] = [
+  { id: 'preparing_images', label: 'Preparing image' },
+  { id: 'analyzing_vision', label: 'Analysing with Gemini' },
+  { id: 'constructing_scene', label: 'Constructing 3D scene' },
+  { id: 'refining_geometry', label: 'Refining geometry' },
+  { id: 'applying_materials_lighting', label: 'Applying materials and lighting' },
+  { id: 'finalising_model', label: 'Finalising 3D model' },
 ];
+
+function computePipelineStageDone(
+  id: PhotoJobStage,
+  params: {
+    hasPhotos: boolean;
+    hasAnalysis: boolean;
+    analysisJob: PhotoJobSnapshot | null;
+    generateJob: PhotoJobSnapshot | null;
+  }
+): boolean {
+  if (id === 'preparing_images') {
+    return (
+      params.hasAnalysis ||
+      params.hasPhotos ||
+      (params.analysisJob?.completedStages?.includes('preparing_images') ?? false)
+    );
+  }
+  if (id === 'analyzing_vision') {
+    return (
+      params.hasAnalysis ||
+      (params.analysisJob?.completedStages?.includes('analyzing_vision') ?? false)
+    );
+  }
+  return params.generateJob?.completedStages?.includes(id) ?? false;
+}
+
+function hashKeySeed(value: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < value.length; i++) {
+    h ^= value.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
 
 export function PhotoTo3DView({
   unit,
@@ -124,6 +159,8 @@ export function PhotoTo3DView({
   const activeJobRef = useRef<ActiveJobRef | null>(null);
   const userEditedIdsRef = useRef<Set<string>>(new Set());
   const sceneRenderStartRef = useRef<number | null>(null);
+  const analyzeReqKeyRef = useRef<{ sig: string; key: string } | null>(null);
+  const generateReqKeyRef = useRef<{ sig: string; key: string } | null>(null);
 
   const [step, setStep] = useState<PhotoStep>(1);
   const [photos, setPhotos] = useState<PhotoUploadItem[]>([]);
@@ -370,6 +407,13 @@ export function PhotoTo3DView({
         }
       : undefined;
 
+    const analyzeSig = hashKeySeed(
+      `${photos.map((p) => `${p.id}:${p.sizeBytes}`).join('|')}|${JSON.stringify(optionalDimensions ?? {})}|${contextNotes.trim()}`
+    );
+    if (!analyzeReqKeyRef.current || analyzeReqKeyRef.current.sig !== analyzeSig) {
+      analyzeReqKeyRef.current = { sig: analyzeSig, key: createClientRequestKey() };
+    }
+
     try {
       const created = await startPhotoAnalyzeJob({
         images: photos.map((p) => ({
@@ -378,7 +422,7 @@ export function PhotoTo3DView({
         })),
         optionalDimensions,
         notes: contextNotes.trim(),
-        clientRequestKey: createClientRequestKey(),
+        clientRequestKey: analyzeReqKeyRef.current.key,
       });
       const ref: ActiveJobRef = {
         jobId: created.jobId,
@@ -419,11 +463,16 @@ export function PhotoTo3DView({
       budgetUsd: Number.isFinite(parsedBudget) && parsedBudget > 0 ? Math.round(parsedBudget) : undefined,
     };
 
+    const generateSig = hashKeySeed(JSON.stringify({ a: analysis, r: payloadReq }));
+    if (!generateReqKeyRef.current || generateReqKeyRef.current.sig !== generateSig) {
+      generateReqKeyRef.current = { sig: generateSig, key: createClientRequestKey() };
+    }
+
     try {
       const created = await startPhotoGenerateJob({
         analysis,
         requirements: payloadReq,
-        clientRequestKey: createClientRequestKey(),
+        clientRequestKey: generateReqKeyRef.current.key,
       });
       const ref: ActiveJobRef = {
         jobId: created.jobId,
@@ -573,6 +622,7 @@ export function PhotoTo3DView({
   const totalUploadOriginalBytes = photos.reduce((s, p) => s + (p.originalSizeBytes ?? p.sizeBytes), 0);
   const totalUploadCompressedBytes = photos.reduce((s, p) => s + p.sizeBytes, 0);
   const totalCompressionMs = photos.reduce((s, p) => s + (p.compressionMs ?? 0), 0);
+  const allOriginalPreserved = photos.length > 0 && photos.every((p) => p.skippedCompression);
 
   return (
     <main className="mx-auto max-w-[1440px] px-5 py-10 sm:px-8 lg:py-12">
@@ -692,7 +742,7 @@ export function PhotoTo3DView({
                 Upload one or multiple photos of the same room
               </p>
               <p className="mt-1 text-xs text-[#5F5B53] dark:text-[#A6A096]">
-                Supports JPG, JPEG, PNG, and WEBP · Up to {MAX_PHOTO_UPLOADS} angles · Automatically resized for analysis
+                Supports JPG, JPEG, PNG, and WEBP · Up to {MAX_PHOTO_UPLOADS} angles · Original quality and aspect ratio preserved
               </p>
             </div>
 
@@ -840,10 +890,17 @@ export function PhotoTo3DView({
                 />
               </label>
 
-              {photos.length > 0 && totalUploadOriginalBytes > totalUploadCompressedBytes && (
+              {photos.length > 0 && allOriginalPreserved && (
                 <p className="mt-3 text-[11px] text-[#5F5B53] dark:text-[#A6A096]">
-                  Optimized upload: <span className="font-mono tabular-nums">{formatKb(totalUploadCompressedBytes)}</span>{' '}
-                  (down from <span className="font-mono tabular-nums">{formatKb(totalUploadOriginalBytes)}</span> · {formatMs(totalCompressionMs)})
+                  Original quality preserved: <span className="font-mono tabular-nums">{formatKb(totalUploadCompressedBytes)}</span>{' '}
+                  across {photos.length} photo{photos.length === 1 ? '' : 's'}
+                </p>
+              )}
+
+              {photos.length > 0 && !allOriginalPreserved && totalUploadOriginalBytes > totalUploadCompressedBytes && (
+                <p className="mt-3 text-[11px] text-[#5F5B53] dark:text-[#A6A096]">
+                  Resized oversized upload: <span className="font-mono tabular-nums">{formatKb(totalUploadCompressedBytes)}</span>{' '}
+                  (from <span className="font-mono tabular-nums">{formatKb(totalUploadOriginalBytes)}</span>, aspect ratio preserved · {formatMs(totalCompressionMs)})
                 </p>
               )}
 
@@ -858,7 +915,10 @@ export function PhotoTo3DView({
                 <div className="mt-4 space-y-2 rounded-sm border border-[#E0C8C5] bg-[#FBECEB] p-3 text-xs leading-relaxed text-[#7D2B24] dark:border-[#513230] dark:bg-[#2C1E1C] dark:text-[#E59890]">
                   <div className="flex items-start gap-2">
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span>{analysisError}</span>
+                    <span>
+                      {analysisError}
+                      {analysisJob?.error?.upstreamStatus ? ` (HTTP ${analysisJob.error.upstreamStatus})` : ''}
+                    </span>
                   </div>
                   {(analysisJob?.canRetry || (activeJobRef.current?.kind === 'analyze' && !analyzing)) && (
                     <button
@@ -875,19 +935,29 @@ export function PhotoTo3DView({
 
               {analyzing && (
                 <div className="mt-4 space-y-2 rounded-sm border border-[#E0DAD0] bg-[#F9F7F3] p-3 text-xs dark:border-[#322F29] dark:bg-[#131311]">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="font-medium text-[#1C1B19] dark:text-[#F2EFE9]">
-                      {analysisJob?.stageLabel ?? 'Starting room analysis job…'}
+                      {analysisJob?.stageLabel ?? 'Preparing image'}
                     </span>
                     <span className="font-mono text-[11px] tabular-nums text-[#8A7152] dark:text-[#B59C7A]">
                       {elapsedSec}s
                     </span>
                   </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E0DAD0] dark:bg-[#2A2823]">
-                    <div
-                      className="h-full bg-[#565A42] transition-all duration-500 dark:bg-[#B59C7A]"
-                      style={{ width: `${analysisJob?.progressPercent ?? 18}%` }}
-                    />
+                  <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10px] tabular-nums text-[#5F5B53] dark:text-[#A6A096]">
+                    <span>
+                      {analysisJob?.completedStages?.includes('analyzing_vision') ? '2/2' : '1/2'} analysis stages
+                    </span>
+                    {analysisJob?.timings?.ttftMs !== undefined && (
+                      <span>TTFT {formatMs(analysisJob.timings.ttftMs)}</span>
+                    )}
+                    {(analysisJob?.timings?.streamChunks ?? 0) > 0 && (
+                      <span>
+                        {analysisJob!.timings.streamChunks} chunks ({((analysisJob!.timings.outputChars ?? 0) / 1024).toFixed(1)} KB)
+                      </span>
+                    )}
+                    {(analysisJob?.timings?.attemptCount ?? 0) > 1 && (
+                      <span>Attempt {analysisJob!.timings.attemptCount}</span>
+                    )}
                   </div>
                 </div>
               )}
@@ -1592,7 +1662,7 @@ export function PhotoTo3DView({
       {/* STEP 4 — BEFORE-AND-AFTER & EDITABLE 3D RESULT */}
       {step === 4 && result && (
         <div className="mt-8 space-y-6">
-          {/* Progressive 5-Stage Generation Bar */}
+          {/* Progressive 6-Stage Generation Tracker (Real Stages & Live Metrics) */}
           {(generating || generateError || connectionNotice || generateJob?.status === 'completed') && (
             <div className="border border-[#E0DAD0] bg-white p-4 text-xs dark:border-[#322F29] dark:bg-[#1B1A17]">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1608,16 +1678,22 @@ export function PhotoTo3DView({
                     {connectionNotice
                       ? connectionNotice
                       : generating
-                        ? `${generateJob?.stageLabel ?? 'Generating room'}… (${elapsedSec}s)`
+                        ? `${generateJob?.stageLabel ?? 'Constructing 3D scene'}… (${elapsedSec}s)`
                         : generateError
-                          ? 'Generation paused — completed stages preserved'
-                          : `All 5 stages ready${generateJob?.timings?.cacheHit ? ' (from cache)' : ''}`}
+                          ? `Generation paused — ${PIPELINE_STAGES.filter((st) => computePipelineStageDone(st.id, { hasPhotos: photos.length > 0, hasAnalysis: Boolean(analysis), analysisJob, generateJob })).length} of ${PIPELINE_STAGES.length} stages completed`
+                          : `All ${PIPELINE_STAGES.length} stages completed${generateJob?.timings?.cacheHit ? ' (cached)' : ''}`}
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {generateJob?.timings && (
                     <span className="hidden font-mono text-[10px] tabular-nums text-[#5F5B53] dark:text-[#A6A096] sm:inline">
-                      Shell {formatMs(generateJob.timings.shellMs)} · AI {generateJob.timings.cacheHit ? 'cached' : formatMs(generateJob.timings.geminiMs)} · 3D {formatMs(viewportLoadMs ?? undefined)}
+                      Shell {formatMs(generateJob.timings.shellMs)} · AI {generateJob.timings.cacheHit ? 'cached' : formatMs(generateJob.timings.geminiMs)}
+                      {generateJob.timings.ttftMs !== undefined ? ` · TTFT ${formatMs(generateJob.timings.ttftMs)}` : ''}
+                      {(generateJob.timings.streamChunks ?? 0) > 0
+                        ? ` · ${generateJob.timings.streamChunks} chunks (${((generateJob.timings.outputChars ?? 0) / 1024).toFixed(1)} KB)`
+                        : ''}
+                      {viewportLoadMs !== null ? ` · 3D ${formatMs(viewportLoadMs)}` : ''}
+                      {(generateJob.timings.attemptCount ?? 0) > 1 ? ` · Attempt ${generateJob.timings.attemptCount}` : ''}
                     </span>
                   )}
                   {generating && (
@@ -1643,10 +1719,18 @@ export function PhotoTo3DView({
                 </div>
               </div>
 
-              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
-                {PROGRESSIVE_STAGES.map((st, idx) => {
-                  const done = generateJob?.completedStages?.includes(st.id) ?? false;
-                  const active = generating && generateJob?.stage === st.id && !done;
+              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+                {PIPELINE_STAGES.map((st, idx) => {
+                  const done = computePipelineStageDone(st.id, {
+                    hasPhotos: photos.length > 0,
+                    hasAnalysis: Boolean(analysis),
+                    analysisJob,
+                    generateJob,
+                  });
+                  const active =
+                    !done &&
+                    ((generating && generateJob?.stage === st.id) ||
+                      (analyzing && analysisJob?.stage === st.id));
                   return (
                     <div
                       key={st.id}
@@ -1672,7 +1756,10 @@ export function PhotoTo3DView({
               </div>
 
               {generateError && (
-                <p className="mt-2.5 text-xs text-[#7D2B24] dark:text-[#E59890]">{generateError}</p>
+                <p className="mt-2.5 text-xs text-[#7D2B24] dark:text-[#E59890]">
+                  {generateError}
+                  {generateJob?.error?.upstreamStatus ? ` (HTTP ${generateJob.error.upstreamStatus})` : ''}
+                </p>
               )}
             </div>
           )}

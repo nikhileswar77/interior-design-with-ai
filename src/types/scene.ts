@@ -552,6 +552,9 @@ export interface PhotoUploadItem {
   sizeBytes: number;
   originalSizeBytes?: number;
   compressionMs?: number;
+  skippedCompression?: boolean;
+  width?: number;
+  height?: number;
 }
 
 export interface PhotoDetectedOpening {
@@ -646,11 +649,10 @@ export type PhotoJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'ca
 export type PhotoAnalyzeStage = 'preparing_images' | 'analyzing_vision' | 'validating_geometry';
 
 export type PhotoGenerateStage =
-  | 'dimensions_architecture'
-  | 'shell_surfaces'
-  | 'openings'
-  | 'furniture'
-  | 'finishing';
+  | 'constructing_scene'
+  | 'refining_geometry'
+  | 'applying_materials_lighting'
+  | 'finalising_model';
 
 export type PhotoJobStage = PhotoAnalyzeStage | PhotoGenerateStage;
 
@@ -658,18 +660,24 @@ export interface PhotoJobTimings {
   totalMs?: number;
   shellMs?: number;
   geminiMs?: number;
+  ttftMs?: number;
   assemblyMs?: number;
   uploadPrepareMs?: number;
   payloadBytes?: number;
   imageCount?: number;
+  outputChars?: number;
+  streamChunks?: number;
+  attemptCount?: number;
   cacheHit?: boolean;
   modelUsed?: string;
+  deduplicatedCount?: number;
 }
 
 export interface PhotoJobErrorInfo {
   code: string;
   message: string;
   retryable: boolean;
+  upstreamStatus?: number;
 }
 
 export interface PhotoJobSnapshot {
@@ -678,7 +686,6 @@ export interface PhotoJobSnapshot {
   status: PhotoJobStatus;
   stage: PhotoJobStage;
   stageLabel: string;
-  progressPercent: number;
   completedStages: PhotoJobStage[];
   createdAt: string;
   updatedAt: string;

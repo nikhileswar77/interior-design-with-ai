@@ -192,207 +192,6 @@ function validateImagePayload(
   return { ok: true, images };
 }
 
-const PHOTO_ANALYSIS_INSTRUCTION = `You are a senior architectural surveyor and interior vision analyst inside GRUHABUDDY.
-Examine the uploaded room photograph(s) carefully and return ONLY JSON matching the schema.
-
-Critical honesty rules:
-- NEVER pretend you know exact millimeter dimensions from photographs. If user dimensions were provided, honor them; otherwise mark dimensions.source="estimated", dimensions.confidence="low" (or "medium" only when multiple angles show clear proportions and standard furniture scale cues), and set dimensionConfirmationNeeded=true.
-- Explicitly note visible architectural features (windows, doors, columns, niches, beams, recessed lighting, baseboards, curtains, flooring seams).
-- Coordinate convention for openings: North wall is -Z, South wall is +Z, West wall is -X, East wall is +X. Assign visible windows/doors consistently to walls based on perspective (e.g., far straight-ahead wall = "north", left wall = "west", right wall = "east", wall behind camera = "south").
-- For each detected object, identify its label, category, approximate hex color, approximate material, whether it was clearly visible ("detected") or inferred ("estimated"), and optionally match it to an exact assetId from this library:
-${VALID_ASSETS_SUMMARY}
-- Available floor materials: ${VALID_FLOORS}
-- Available wall surface types: plaster, wallpaper, marble, stone, wood, tiles, concrete
-- Available ceiling finishes: matte_white, warm_plaster, oak_slats, dark_charcoal
-- Available lighting presets: ${VALID_LIGHTS}`;
-
-const PHOTO_ANALYSIS_SCHEMA = {
-  type: 'object',
-  properties: {
-    roomType: {
-      type: 'string',
-      enum: ['living', 'bedroom', 'kitchen', 'dining', 'bathroom', 'office', 'study', 'studio'],
-    },
-    roomTypeConfidence: { type: 'string', enum: ['detected', 'estimated'] },
-    dimensions: {
-      type: 'object',
-      properties: {
-        width: { type: 'number' },
-        length: { type: 'number' },
-        height: { type: 'number' },
-        confidence: { type: 'string', enum: ['low', 'medium', 'high'] },
-        note: { type: 'string' },
-      },
-      required: ['width', 'length', 'height', 'confidence', 'note'],
-    },
-    walls: {
-      type: 'object',
-      properties: {
-        primaryColor: { type: 'string' },
-        surfaceType: {
-          type: 'string',
-          enum: ['plaster', 'wallpaper', 'marble', 'stone', 'wood', 'tiles', 'concrete'],
-        },
-        notes: { type: 'string' },
-      },
-      required: ['primaryColor', 'surfaceType'],
-    },
-    floor: {
-      type: 'object',
-      properties: {
-        material: { type: 'string' },
-        colorTint: { type: 'string' },
-        notes: { type: 'string' },
-      },
-      required: ['material'],
-    },
-    ceiling: {
-      type: 'object',
-      properties: {
-        finish: { type: 'string' },
-        color: { type: 'string' },
-        notes: { type: 'string' },
-      },
-      required: ['finish', 'color'],
-    },
-    lighting: {
-      type: 'object',
-      properties: {
-        preset: { type: 'string' },
-        sources: { type: 'array', items: { type: 'string' } },
-      },
-      required: ['preset', 'sources'],
-    },
-    openings: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          type: { type: 'string', enum: ['window', 'door'] },
-          wall: { type: 'string', enum: ['north', 'south', 'east', 'west'] },
-          offset: { type: 'number' },
-          width: { type: 'number' },
-          height: { type: 'number' },
-          sillHeight: { type: 'number' },
-          confidence: { type: 'string', enum: ['detected', 'estimated'] },
-          notes: { type: 'string' },
-        },
-        required: ['type', 'wall', 'width', 'height', 'confidence'],
-      },
-    },
-    detectedItems: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          label: { type: 'string' },
-          category: { type: 'string' },
-          approximateColor: { type: 'string' },
-          approximateMaterial: { type: 'string' },
-          matchedAssetId: { type: 'string' },
-          confidence: { type: 'string', enum: ['detected', 'estimated'] },
-        },
-        required: ['label', 'category', 'confidence'],
-      },
-    },
-    architecturalFeatures: { type: 'array', items: { type: 'string' } },
-    cornersVisible: { type: 'integer' },
-    summary: { type: 'string' },
-    uncertaintyWarnings: { type: 'array', items: { type: 'string' } },
-    dimensionConfirmationNeeded: { type: 'boolean' },
-  },
-  required: ['roomType', 'dimensions', 'walls', 'floor', 'ceiling', 'lighting', 'openings', 'detectedItems', 'summary'],
-};
-
-const PHOTO_GENERATE_INSTRUCTION = `You are the lead 3D spatial designer inside GRUHABUDDY.
-Given a verified room analysis (with dimensions and preserved doors/windows) and the user's design requirements, produce an ACTUAL EDITABLE 3D ROOM SPECIFICATION as JSON using ONLY real assetId values from the catalog below.
-
-Coordinate system:
-- Room floor center is (0, 0, 0). X goes from -width/2 (west) to +width/2 (east). Z goes from -length/2 (north) to +length/2 (south). Y is vertical (0 = floor).
-- Do NOT place large furniture directly in front of doors (leave >= 1.0m swing/walkway clearance) or blocking tall windows.
-- Place sofas facing the focal wall/TV/coffee table, rugs beneath seating/beds (scale appropriately), side tables beside sofas/beds, dining chairs tucked around dining tables, wall art near a wall (e.g. z ≈ -length/2 + 0.08 or x ≈ ±width/2), chandeliers/pendants centered over seating/dining zones.
-- Honor the user's style, colours, materials, budget, and preserve/remove instructions.
-- Every item must use an exact assetId string from the catalog below. Never invent asset IDs.
-
-Available floor materials: ${VALID_FLOORS}
-Available wall finishes: ${VALID_WALLS}
-Available lighting presets: ${VALID_LIGHTS}
-Available ceiling finishes: matte_white, warm_plaster, oak_slats, dark_charcoal
-Available 3D catalog assets (exact assetId | dims | price):
-${VALID_ASSETS_SUMMARY}`;
-
-const PHOTO_GENERATE_SCHEMA = {
-  type: 'object',
-  properties: {
-    name: { type: 'string' },
-    roomType: {
-      type: 'string',
-      enum: ['living', 'bedroom', 'kitchen', 'dining', 'bathroom', 'office', 'study', 'studio'],
-    },
-    rationale: { type: 'string' },
-    budgetNote: { type: 'string' },
-    surfaces: {
-      type: 'object',
-      properties: {
-        wallColor: { type: 'string' },
-        wallFinish: { type: 'string' },
-        wallSurfaceType: {
-          type: 'string',
-          enum: ['plaster', 'wallpaper', 'marble', 'stone', 'wood', 'tiles', 'concrete'],
-        },
-        wallRoughness: { type: 'number' },
-        walls: {
-          type: 'object',
-          properties: {
-            north: { type: 'object', properties: { color: { type: 'string' }, surfaceType: { type: 'string' }, roughness: { type: 'number' } } },
-            south: { type: 'object', properties: { color: { type: 'string' }, surfaceType: { type: 'string' }, roughness: { type: 'number' } } },
-            east: { type: 'object', properties: { color: { type: 'string' }, surfaceType: { type: 'string' }, roughness: { type: 'number' } } },
-            west: { type: 'object', properties: { color: { type: 'string' }, surfaceType: { type: 'string' }, roughness: { type: 'number' } } },
-          },
-        },
-        floorMaterial: { type: 'string' },
-        floorColorTint: { type: 'string' },
-        floorRoughness: { type: 'number' },
-        ceilingFinish: { type: 'string' },
-        ceilingColor: { type: 'string' },
-      },
-      required: ['wallColor', 'floorMaterial', 'ceilingFinish'],
-    },
-    lighting: {
-      type: 'object',
-      properties: {
-        preset: { type: 'string' },
-        brightness: { type: 'number' },
-        exposure: { type: 'number' },
-        warmth: { type: 'number' },
-      },
-      required: ['preset'],
-    },
-    items: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          assetId: { type: 'string' },
-          variantId: { type: 'string' },
-          x: { type: 'number' },
-          y: { type: 'number' },
-          z: { type: 'number' },
-          rotationY: { type: 'number' },
-          scale: { type: 'number' },
-          color: { type: 'string' },
-          secondaryColor: { type: 'string' },
-          materialType: {
-            type: 'string',
-            enum: ['default', 'fabric', 'linen', 'velvet', 'suede', 'leather', 'wood', 'brushed_metal', 'metal', 'glass', 'marble', 'granite', 'stone', 'concrete', 'ceramic', 'tiles', 'painted'],
-          },
-        },
-        required: ['assetId', 'x', 'z'],
-      },
-    },
-  },
-  required: ['name', 'roomType', 'rationale', 'surfaces', 'lighting', 'items'],
-};
 
 async function startServer() {
   const app = express();
@@ -711,6 +510,7 @@ async function startServer() {
       res.status(classified.httpStatus).json({
         error: classified.message,
         code: classified.code,
+        ...(classified.upstreamStatus !== undefined ? { upstreamStatus: classified.upstreamStatus } : {}),
       });
     }
   });
@@ -761,6 +561,7 @@ async function startServer() {
       res.status(classified.httpStatus).json({
         error: classified.message,
         code: classified.code,
+        ...(classified.upstreamStatus !== undefined ? { upstreamStatus: classified.upstreamStatus } : {}),
       });
     }
   });

@@ -223,14 +223,13 @@ export const FAST_PHOTO_GENERATE_SCHEMA = {
 };
 
 const STAGE_LABELS: Record<PhotoJobStage, string> = {
-  preparing_images: 'Preparing & validating photos',
-  analyzing_vision: 'Analyzing room geometry with Gemini',
-  validating_geometry: 'Validating dimensions & openings',
-  dimensions_architecture: 'Room dimensions & architecture',
-  shell_surfaces: 'Floor, walls & ceiling',
-  openings: 'Doors & windows',
-  furniture: 'Furniture placement',
-  finishing: 'Materials, lighting & decor',
+  preparing_images: 'Preparing image',
+  analyzing_vision: 'Analysing with Gemini',
+  validating_geometry: 'Constructing 3D scene',
+  constructing_scene: 'Constructing 3D scene',
+  refining_geometry: 'Refining geometry',
+  applying_materials_lighting: 'Applying materials and lighting',
+  finalising_model: 'Finalising 3D model',
 };
 
 const MAX_JOBS = 60;
@@ -239,8 +238,8 @@ const MAX_JOB_RUNTIME_MS = 180_000;
 const CACHE_TTL_ANALYSIS_MS = 20 * 60_000;
 const CACHE_TTL_SCENE_MS = 15 * 60_000;
 const MAX_CACHE_ENTRIES = 40;
-const ANALYSIS_GEMINI_TIMEOUT_MS = 45_000;
-const SCENE_GEMINI_TIMEOUT_MS = 50_000;
+const ANALYSIS_GEMINI_TIMEOUT_MS = 60_000;
+const SCENE_GEMINI_TIMEOUT_MS = 65_000;
 
 export interface AnalyzeJobInput {
   images: { mime_type: PhotoMimeType; data: string }[];
@@ -261,7 +260,6 @@ interface InternalJobRecord {
   kind: PhotoJobKind;
   status: PhotoJobStatus;
   stage: PhotoJobStage;
-  progressPercent: number;
   completedStages: PhotoJobStage[];
   createdAtMs: number;
   updatedAtMs: number;
@@ -388,7 +386,6 @@ function toSnapshot(job: InternalJobRecord): PhotoJobSnapshot {
     status: job.status,
     stage: job.stage,
     stageLabel: STAGE_LABELS[job.stage],
-    progressPercent: job.progressPercent,
     completedStages: [...job.completedStages],
     createdAt: new Date(job.createdAtMs).toISOString(),
     updatedAt: new Date(job.updatedAtMs).toISOString(),
@@ -446,11 +443,137 @@ function findDuplicateActiveJob(
   return null;
 }
 
-/** Shared optimized Gemini vision analysis call (fast model + fallback + bounded retries). */
+interface StreamMetrics {
+  ttftMs?: number;
+  outputChars: number;
+  streamChunks: number;
+}
+
+type StreamProgressCallback = (metrics: StreamMetrics) => void;
+
+/**
+ * Streams a Gemini Interactions API JSON response with SDK-internal retries disabled
+ * so our outer retry layer handles timeouts, rate limits, and incomplete JSON cleanly.
+ */
+async function streamGeminiJsonText(
+  ctx: NonNullable<ReturnType<typeof getGeminiContext>>,
+  params: {
+    model: string;
+    system_instruction: string;
+    input: string | Array<{ type: 'image'; mime_type: PhotoMimeType; data: string } | { type: 'text'; text: string }>;
+    response_format: {
+      type: 'text';
+      mime_type: 'application/json';
+      schema: Record<string, unknown>;
+    };
+  },
+  options: {
+    timeoutMs: number;
+    signal: AbortSignal;
+    onProgress?: StreamProgressCallback;
+  }
+): Promise<{ rawText: string; parsed: unknown; metrics: StreamMetrics }> {
+  const startedAt = Date.now();
+  const stream = await ctx.ai.interactions.create(
+    {
+      model: params.model,
+      system_instruction: params.system_instruction,
+      input: params.input,
+      store: false,
+      stream: true,
+      generation_config: { thinking_level: 'minimal' },
+      response_format: params.response_format,
+    },
+    {
+      timeout_ms: options.timeoutMs,
+      retries: { strategy: 'none' },
+      signal: options.signal,
+    }
+  );
+
+  let rawText = '';
+  let ttftMs: number | undefined;
+  let streamChunks = 0;
+  let lastReportMs = 0;
+
+  for await (const event of stream) {
+    if (options.signal.aborted) {
+      throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+    }
+    if (event.event_type === 'error') {
+      const msg = event.error?.message || 'Gemini stream returned an error event.';
+      const code = event.error?.code;
+      const numericCode = typeof code === 'number' ? code : 502;
+      throw Object.assign(new Error(scrubSecrets(msg)), {
+        status: numericCode,
+        code: typeof code === 'string' ? code : numericCode,
+      });
+    }
+    if (event.event_type === 'step.delta' && event.delta?.type === 'text' && event.delta.text) {
+      if (ttftMs === undefined) {
+        ttftMs = Math.max(1, Date.now() - startedAt);
+      }
+      rawText += event.delta.text;
+      streamChunks += 1;
+      const now = Date.now();
+      if (options.onProgress && (streamChunks === 1 || now - lastReportMs >= 120)) {
+        lastReportMs = now;
+        options.onProgress({
+          ttftMs,
+          outputChars: rawText.length,
+          streamChunks,
+        });
+      }
+    }
+  }
+
+  const metrics: StreamMetrics = {
+    ttftMs,
+    outputChars: rawText.length,
+    streamChunks,
+  };
+  options.onProgress?.(metrics);
+
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    throw Object.assign(new Error('Gemini returned an empty streamed response.'), {
+      status: 502,
+      code: 'invalid_response',
+    });
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw Object.assign(new Error('Gemini stream ended with incomplete or invalid JSON.'), {
+      status: 502,
+      code: 'invalid_response',
+    });
+  }
+
+  return { rawText: trimmed, parsed, metrics };
+}
+
+/** Shared optimized Gemini vision analysis call (streaming fast model + fallback + bounded retries). */
 export async function executeFastPhotoAnalysis(
   input: AnalyzeJobInput,
-  options: { signal?: AbortSignal; skipCache?: boolean } = {}
-): Promise<{ analysis: PhotoRoomAnalysis; geminiMs: number; cacheHit: boolean; modelUsed: string }> {
+  options: {
+    signal?: AbortSignal;
+    skipCache?: boolean;
+    onProgress?: StreamProgressCallback;
+    onAttempt?: (attempt: number) => void;
+  } = {}
+): Promise<{
+  analysis: PhotoRoomAnalysis;
+  geminiMs: number;
+  cacheHit: boolean;
+  modelUsed: string;
+  ttftMs?: number;
+  outputChars?: number;
+  streamChunks?: number;
+  attemptCount: number;
+}> {
   const fingerprint = buildAnalysisFingerprint(input);
   if (!options.skipCache) {
     const cached = getFreshCache(analysisCache, fingerprint, CACHE_TTL_ANALYSIS_MS);
@@ -460,6 +583,7 @@ export async function executeFastPhotoAnalysis(
         geminiMs: 0,
         cacheHit: true,
         modelUsed: cached.modelUsed,
+        attemptCount: 0,
       };
     }
   }
@@ -486,69 +610,96 @@ export async function executeFastPhotoAnalysis(
 
   const t0 = Date.now();
   let modelUsed = FAST_ANALYSIS_MODEL;
-  let rawText = '';
+  let totalAttempts = 0;
 
   const invokeModel = async (model: string) =>
     runGeminiWithRetry(
-      () =>
-        ctx.ai.interactions.create({
-          model,
-          system_instruction: FAST_PHOTO_ANALYSIS_INSTRUCTION,
-          input: contentBlocks,
-          store: false,
-          generation_config: { thinking_level: 'minimal' },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: FAST_PHOTO_ANALYSIS_SCHEMA,
+      ({ signal }) =>
+        streamGeminiJsonText(
+          ctx,
+          {
+            model,
+            system_instruction: FAST_PHOTO_ANALYSIS_INSTRUCTION,
+            input: contentBlocks,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: FAST_PHOTO_ANALYSIS_SCHEMA,
+            },
           },
-        }),
+          {
+            timeoutMs: ANALYSIS_GEMINI_TIMEOUT_MS,
+            signal,
+            onProgress: options.onProgress,
+          }
+        ),
       {
         modelName: model,
         maxRetries: 2,
-        baseDelayMs: 650,
+        baseDelayMs: 700,
         timeoutMs: ANALYSIS_GEMINI_TIMEOUT_MS,
         signal: options.signal,
+        onAttempt: (attempt) => options.onAttempt?.(totalAttempts + attempt),
       }
     );
 
+  let streamOut: { rawText: string; parsed: unknown; metrics: StreamMetrics };
   try {
-    const interaction = await invokeModel(FAST_ANALYSIS_MODEL);
-    rawText = interaction.output_text?.trim() ?? '';
+    const res = await invokeModel(FAST_ANALYSIS_MODEL);
+    streamOut = res.value;
+    totalAttempts += res.attempts;
     recordGeminiSuccess(ctx.keyHash, ctx.keySource);
   } catch (err: unknown) {
     const classified = classifyGeminiError(err, FAST_ANALYSIS_MODEL);
     // Automatic graceful fallback if the fast lite model isn't enabled on this key
     if (classified.code === 'model_not_found' && !options.signal?.aborted) {
       modelUsed = FAST_SCENE_MODEL;
-      const interaction = await invokeModel(FAST_SCENE_MODEL);
-      rawText = interaction.output_text?.trim() ?? '';
+      const res = await invokeModel(FAST_SCENE_MODEL);
+      streamOut = res.value;
+      totalAttempts += res.attempts;
       recordGeminiSuccess(ctx.keyHash, ctx.keySource);
     } else {
       throw err;
     }
   }
 
-  if (!rawText) {
-    throw Object.assign(new Error('Vision analysis returned an empty response. Please try again.'), {
-      status: 502,
-      code: 'upstream_error',
-    });
-  }
-
-  const parsed = JSON.parse(rawText);
-  const analysis = sanitizePhotoAnalysis(parsed, input.optionalDimensions);
+  const analysis = sanitizePhotoAnalysis(streamOut.parsed, input.optionalDimensions);
   const geminiMs = Date.now() - t0;
   setBoundedCache(analysisCache, fingerprint, analysis, modelUsed);
 
-  return { analysis, geminiMs, cacheHit: false, modelUsed };
+  return {
+    analysis,
+    geminiMs,
+    cacheHit: false,
+    modelUsed,
+    ttftMs: streamOut.metrics.ttftMs,
+    outputChars: streamOut.metrics.outputChars,
+    streamChunks: streamOut.metrics.streamChunks,
+    attemptCount: totalAttempts,
+  };
 }
 
-/** Shared optimized Gemini structured scene generator (NO redundant image uploads). */
+/** Shared optimized Gemini structured scene generator (streaming, NO redundant image uploads). */
 export async function executeFastPhotoSceneGen(
   input: GenerateJobInput,
-  options: { signal?: AbortSignal; skipCache?: boolean } = {}
-): Promise<{ result: PhotoTo3DResult; geminiMs: number; assemblyMs: number; cacheHit: boolean; modelUsed: string }> {
+  options: {
+    signal?: AbortSignal;
+    skipCache?: boolean;
+    onProgress?: StreamProgressCallback;
+    onAttempt?: (attempt: number) => void;
+  } = {}
+): Promise<{
+  result: PhotoTo3DResult;
+  geminiMs: number;
+  assemblyMs: number;
+  cacheHit: boolean;
+  modelUsed: string;
+  ttftMs?: number;
+  outputChars?: number;
+  streamChunks?: number;
+  attemptCount: number;
+  deduplicatedCount?: number;
+}> {
   const fingerprint = buildSceneFingerprint(input);
   if (!options.skipCache) {
     const cached = getFreshCache(sceneCache, fingerprint, CACHE_TTL_SCENE_MS);
@@ -559,6 +710,7 @@ export async function executeFastPhotoSceneGen(
         assemblyMs: 1,
         cacheHit: true,
         modelUsed: cached.modelUsed,
+        attemptCount: 0,
       };
     }
   }
@@ -619,51 +771,86 @@ export async function executeFastPhotoSceneGen(
   };
 
   const t0 = Date.now();
-  const interaction = await runGeminiWithRetry(
-    () =>
-      ctx.ai.interactions.create({
-        model: FAST_SCENE_MODEL,
-        system_instruction: FAST_PHOTO_GENERATE_INSTRUCTION,
-        input: `RoomAnalysis:${JSON.stringify(compactAnalysis)}\nBrief:${JSON.stringify(compactReq)}`,
-        store: false,
-        generation_config: { thinking_level: 'minimal' },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: FAST_PHOTO_GENERATE_SCHEMA,
-        },
-      }),
-    {
-      modelName: FAST_SCENE_MODEL,
-      maxRetries: 2,
-      baseDelayMs: 700,
-      timeoutMs: SCENE_GEMINI_TIMEOUT_MS,
-      signal: options.signal,
+  let modelUsed = FAST_SCENE_MODEL;
+  let totalAttempts = 0;
+
+  const invokeSceneModel = async (model: string, maxRetries: number) =>
+    runGeminiWithRetry(
+      ({ signal }) =>
+        streamGeminiJsonText(
+          ctx,
+          {
+            model,
+            system_instruction: FAST_PHOTO_GENERATE_INSTRUCTION,
+            input: `RoomAnalysis:${JSON.stringify(compactAnalysis)}\nBrief:${JSON.stringify(compactReq)}`,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: FAST_PHOTO_GENERATE_SCHEMA,
+            },
+          },
+          {
+            timeoutMs: SCENE_GEMINI_TIMEOUT_MS,
+            signal,
+            onProgress: options.onProgress,
+          }
+        ),
+      {
+        modelName: model,
+        maxRetries,
+        baseDelayMs: 750,
+        timeoutMs: SCENE_GEMINI_TIMEOUT_MS,
+        signal: options.signal,
+        onAttempt: (attempt) => options.onAttempt?.(totalAttempts + attempt),
+      }
+    );
+
+  let streamOut: { rawText: string; parsed: unknown; metrics: StreamMetrics };
+  try {
+    // Do not sleep/retry on the same rate-limited model before checking the fallback model
+    const res = await invokeSceneModel(FAST_SCENE_MODEL, 0);
+    streamOut = res.value;
+    totalAttempts += res.attempts;
+    recordGeminiSuccess(ctx.keyHash, ctx.keySource);
+  } catch (err: unknown) {
+    const classified = classifyGeminiError(err, FAST_SCENE_MODEL);
+    // Verified live: some keys rate-limit gemini-helium while gemini-3.5-flash-lite responds cleanly
+    if (
+      (classified.code === 'rate_limited' || classified.code === 'model_not_found') &&
+      !options.signal?.aborted
+    ) {
+      modelUsed = FAST_ANALYSIS_MODEL;
+      const res = await invokeSceneModel(FAST_ANALYSIS_MODEL, 1);
+      streamOut = res.value;
+      totalAttempts += res.attempts;
+      recordGeminiSuccess(ctx.keyHash, ctx.keySource);
+    } else {
+      throw err;
     }
-  );
-  recordGeminiSuccess(ctx.keyHash, ctx.keySource);
+  }
   const geminiMs = Date.now() - t0;
 
-  const rawText = interaction.output_text?.trim() ?? '';
-  if (!rawText) {
-    throw Object.assign(new Error('3D scene generator returned an empty response. Please try again.'), {
-      status: 502,
-      code: 'upstream_error',
-    });
-  }
-
   const tAsm = Date.now();
-  const parsed = JSON.parse(rawText);
   const result = buildEditableSceneFromPhotoSpec(
-    parsed,
+    streamOut.parsed,
     safeAnalysis,
     `Redesigned ${safeAnalysis.roomType[0].toUpperCase()}${safeAnalysis.roomType.slice(1)} Room`
   );
   const assemblyMs = Math.max(1, Date.now() - tAsm);
 
-  setBoundedCache(sceneCache, fingerprint, result, FAST_SCENE_MODEL);
+  setBoundedCache(sceneCache, fingerprint, result, modelUsed);
 
-  return { result, geminiMs, assemblyMs, cacheHit: false, modelUsed: FAST_SCENE_MODEL };
+  return {
+    result,
+    geminiMs,
+    assemblyMs,
+    cacheHit: false,
+    modelUsed,
+    ttftMs: streamOut.metrics.ttftMs,
+    outputChars: streamOut.metrics.outputChars,
+    streamChunks: streamOut.metrics.streamChunks,
+    attemptCount: totalAttempts,
+  };
 }
 
 function runAnalyzeWorker(job: InternalJobRecord): void {
@@ -684,14 +871,35 @@ function runAnalyzeWorker(job: InternalJobRecord): void {
   job.status = 'running';
   job.error = undefined;
   job.stage = 'analyzing_vision';
-  job.progressPercent = 35;
   job.updatedAtMs = Date.now();
 
   void (async () => {
     try {
-      const { analysis, geminiMs, cacheHit, modelUsed } = await executeFastPhotoAnalysis(input, {
+      const {
+        analysis,
+        geminiMs,
+        cacheHit,
+        modelUsed,
+        ttftMs,
+        outputChars,
+        streamChunks,
+        attemptCount,
+      } = await executeFastPhotoAnalysis(input, {
         signal: controller.signal,
         skipCache: job.retryCount > 0,
+        onAttempt: (attempt) => {
+          job.timings = { ...job.timings, attemptCount: attempt };
+          job.updatedAtMs = Date.now();
+        },
+        onProgress: (metrics) => {
+          job.timings = {
+            ...job.timings,
+            ttftMs: metrics.ttftMs,
+            outputChars: metrics.outputChars,
+            streamChunks: metrics.streamChunks,
+          };
+          job.updatedAtMs = Date.now();
+        },
       });
 
       if (controller.signal.aborted) {
@@ -700,16 +908,18 @@ function runAnalyzeWorker(job: InternalJobRecord): void {
 
       addCompletedStage(job, 'analyzing_vision');
       job.stage = 'validating_geometry';
-      job.progressPercent = 85;
       job.updatedAtMs = Date.now();
 
       job.analysis = analysis;
       addCompletedStage(job, 'validating_geometry');
       job.status = 'completed';
-      job.progressPercent = 100;
       job.timings = {
         ...job.timings,
         geminiMs,
+        ttftMs,
+        outputChars,
+        streamChunks,
+        attemptCount,
         cacheHit,
         modelUsed,
         totalMs: Date.now() - job.createdAtMs,
@@ -746,15 +956,16 @@ function runAnalyzeWorker(job: InternalJobRecord): void {
       const classified = classifyGeminiError(err, FAST_ANALYSIS_MODEL);
       const ctx = getGeminiContext();
       if (ctx) recordGeminiFailure(ctx.keyHash, ctx.keySource, classified);
-      if (classified.code === 'upstream_error') {
-        console.error('[photo-jobs] analyze failed:', scrubSecrets(anyErr?.message ?? classified.code));
-      }
+      console.error(
+        `[photo-jobs] analyze failed code=${classified.code} status=${classified.upstreamStatus ?? classified.httpStatus} model=${FAST_ANALYSIS_MODEL} durationMs=${Date.now() - job.createdAtMs} retryable=${classified.retryable} detail=${scrubSecrets(anyErr?.message ?? classified.code).slice(0, 180)}`
+      );
 
       job.status = 'failed';
       job.error = {
         code: classified.code,
         message: classified.message,
         retryable: classified.retryable,
+        ...(classified.upstreamStatus !== undefined ? { upstreamStatus: classified.upstreamStatus } : {}),
       };
       job.timings.totalMs = Date.now() - job.createdAtMs;
       job.updatedAtMs = Date.now();
@@ -779,48 +990,67 @@ function runGenerateWorker(job: InternalJobRecord): void {
   job.controller = controller;
   job.status = 'running';
   job.error = undefined;
-  job.stage = 'furniture';
-  job.progressPercent = 58;
+  job.stage = 'refining_geometry';
   job.updatedAtMs = Date.now();
 
   void (async () => {
     try {
-      const { result, geminiMs, assemblyMs, cacheHit, modelUsed } = await executeFastPhotoSceneGen(input, {
+      const {
+        result,
+        geminiMs,
+        assemblyMs,
+        cacheHit,
+        modelUsed,
+        ttftMs,
+        outputChars,
+        streamChunks,
+        attemptCount,
+      } = await executeFastPhotoSceneGen(input, {
         signal: controller.signal,
         skipCache: job.retryCount > 0,
+        onAttempt: (attempt) => {
+          job.timings = { ...job.timings, attemptCount: attempt };
+          job.updatedAtMs = Date.now();
+        },
+        onProgress: (metrics) => {
+          job.timings = {
+            ...job.timings,
+            ttftMs: metrics.ttftMs,
+            outputChars: metrics.outputChars,
+            streamChunks: metrics.streamChunks,
+          };
+          job.updatedAtMs = Date.now();
+        },
       });
 
       if (controller.signal.aborted) {
         throw Object.assign(new Error('Cancelled'), { name: 'AbortError' });
       }
 
-      // Stage 4: publish core furniture layout progressively before final finishing touches
+      // Stage: publish core furniture geometry before applying final material/lighting overrides
       job.partialResult = buildStage4PartialResult(result);
-      addCompletedStage(job, 'furniture');
-      job.stage = 'finishing';
-      job.progressPercent = 86;
+      addCompletedStage(job, 'refining_geometry');
+      job.stage = 'applying_materials_lighting';
       job.timings = {
         ...job.timings,
         geminiMs,
         assemblyMs,
+        ttftMs,
+        outputChars,
+        streamChunks,
+        attemptCount,
         cacheHit,
         modelUsed,
       };
       job.updatedAtMs = Date.now();
 
-      // Yield one event-loop turn so an in-flight poll can observe Stage 4 furniture first
-      await new Promise((resolve) => setTimeout(resolve, 60));
-
-      if (controller.signal.aborted) {
-        throw Object.assign(new Error('Cancelled'), { name: 'AbortError' });
-      }
-
-      // Stage 5: final materials, lighting, rugs, curtains & decorative assets
-      job.result = result;
+      // Stage: final materials, lighting, rugs, curtains & decorative assets
       job.partialResult = result;
-      addCompletedStage(job, 'finishing');
+      addCompletedStage(job, 'applying_materials_lighting');
+      job.stage = 'finalising_model';
+      job.result = result;
+      addCompletedStage(job, 'finalising_model');
       job.status = 'completed';
-      job.progressPercent = 100;
       job.timings = {
         ...job.timings,
         totalMs: Date.now() - job.createdAtMs,
@@ -855,15 +1085,16 @@ function runGenerateWorker(job: InternalJobRecord): void {
       const classified = classifyGeminiError(err, FAST_SCENE_MODEL);
       const ctx = getGeminiContext();
       if (ctx) recordGeminiFailure(ctx.keyHash, ctx.keySource, classified);
-      if (classified.code === 'upstream_error') {
-        console.error('[photo-jobs] generate failed:', scrubSecrets(anyErr?.message ?? classified.code));
-      }
+      console.error(
+        `[photo-jobs] generate failed code=${classified.code} status=${classified.upstreamStatus ?? classified.httpStatus} model=${FAST_SCENE_MODEL} durationMs=${Date.now() - job.createdAtMs} retryable=${classified.retryable} detail=${scrubSecrets(anyErr?.message ?? classified.code).slice(0, 180)}`
+      );
 
       job.status = 'failed';
       job.error = {
         code: classified.code,
         message: `${classified.message} Your room shell and openings remain intact and editable.`,
         retryable: classified.retryable,
+        ...(classified.upstreamStatus !== undefined ? { upstreamStatus: classified.upstreamStatus } : {}),
       };
       job.timings.totalMs = Date.now() - job.createdAtMs;
       job.updatedAtMs = Date.now();
@@ -902,7 +1133,6 @@ export function createAnalyzeJob(
     kind: 'analyze',
     status: 'queued',
     stage: 'preparing_images',
-    progressPercent: 15,
     completedStages: ['preparing_images'],
     createdAtMs: now,
     updatedAtMs: now,
@@ -976,10 +1206,9 @@ export function createGenerateJob(
     fingerprint,
     kind: 'generate',
     status: 'queued',
-    stage: 'openings',
-    progressPercent: 48,
-    // Stages 1, 2, and 3 are built immediately so the editable 3D room opens with zero wait
-    completedStages: ['dimensions_architecture', 'shell_surfaces', 'openings'],
+    stage: 'constructing_scene',
+    // Shell with dimensions, floor, walls, ceiling & openings is built immediately
+    completedStages: ['constructing_scene'],
     createdAtMs: now,
     updatedAtMs: now,
     partialResult: shellResult,

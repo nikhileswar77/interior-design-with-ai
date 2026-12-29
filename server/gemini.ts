@@ -31,6 +31,8 @@ export type GeminiStatusCode =
   | 'permission_denied'
   | 'quota_exhausted'
   | 'rate_limited'
+  | 'timeout'
+  | 'invalid_response'
   | 'model_not_found'
   | 'bad_request'
   | 'upstream_error';
@@ -38,6 +40,8 @@ export type GeminiStatusCode =
 export interface ClassifiedGeminiError {
   code: Exclude<GeminiStatusCode, 'connected' | 'unverified'>;
   httpStatus: number;
+  upstreamStatus?: number;
+  retryAfterMs?: number;
   message: string;
   retryable: boolean;
 }
@@ -143,7 +147,10 @@ export function getGeminiContext(): { ai: GoogleGenAI; keySource: string; keyHas
       keySource: resolved.keySource,
       ai: new GoogleGenAI({
         apiKey: resolved.apiKey,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        httpOptions: {
+          headers: { 'User-Agent': 'aistudio-build' },
+          timeout: 65_000,
+        },
       }),
     };
   }
@@ -154,9 +161,30 @@ export function getGeminiContext(): { ai: GoogleGenAI; keySource: string; keyHas
   };
 }
 
+function extractRetryAfterMs(err: unknown): number | undefined {
+  const anyErr = err as { headers?: { get?: (k: string) => string | null } | Record<string, unknown> };
+  const headers = anyErr?.headers;
+  let raw: string | null | undefined;
+  if (headers && typeof headers.get === 'function') {
+    raw = headers.get('retry-after');
+  } else if (headers && typeof headers === 'object') {
+    raw = String((headers as Record<string, unknown>)['retry-after'] ?? (headers as Record<string, unknown>)['Retry-After'] ?? '');
+  }
+  if (!raw) return undefined;
+  const secs = Number(raw);
+  if (Number.isFinite(secs) && secs > 0) return Math.min(15_000, Math.round(secs * 1000));
+  return undefined;
+}
+
 /** Maps upstream SDK errors to clear, safe, user-facing diagnostics without exposing secrets. */
 export function classifyGeminiError(err: unknown, modelName = DEFAULT_GEMINI_MODEL): ClassifiedGeminiError {
-  const anyErr = err as { status?: number; statusCode?: number; code?: string | number; message?: string; name?: string };
+  const anyErr = err as {
+    status?: number;
+    statusCode?: number;
+    code?: string | number;
+    message?: string;
+    name?: string;
+  };
   if (anyErr?.name === 'AbortError' || anyErr?.code === 'ABORT_ERR') {
     return {
       code: 'upstream_error',
@@ -181,6 +209,33 @@ export function classifyGeminiError(err: unknown, modelName = DEFAULT_GEMINI_MOD
         : String(err ?? '');
   const rawMessage = scrubSecrets(messageCandidate);
   const lower = rawMessage.toLowerCase();
+  const retryAfterMs = extractRetryAfterMs(err);
+
+  if (anyErr?.code === 'invalid_response' || lower.includes('unexpected end of json') || err instanceof SyntaxError) {
+    return {
+      code: 'invalid_response',
+      httpStatus: 502,
+      upstreamStatus: rawStatus !== 500 ? rawStatus : undefined,
+      message: 'The AI response was incomplete or invalid JSON. Please retry—your uploaded photos and completed stages are preserved.',
+      retryable: true,
+    };
+  }
+
+  if (
+    anyErr?.name === 'RequestTimeoutError' ||
+    rawStatus === 408 ||
+    rawStatus === 504 ||
+    lower.includes('timed out') ||
+    lower.includes('timeout')
+  ) {
+    return {
+      code: 'timeout',
+      httpStatus: 504,
+      upstreamStatus: rawStatus,
+      message: 'The Gemini request timed out before finishing. Please retry—your uploaded photos and completed stages are preserved.',
+      retryable: true,
+    };
+  }
 
   const isInvalidKey =
     rawStatus === 401 ||
@@ -193,6 +248,7 @@ export function classifyGeminiError(err: unknown, modelName = DEFAULT_GEMINI_MOD
     return {
       code: 'invalid_key',
       httpStatus: 401,
+      upstreamStatus: rawStatus,
       message:
         'The configured Gemini API key was rejected as invalid. Please verify GEMINI_API_KEY (or fallback GEMINI_API_KEY2) in Settings > Secrets.',
       retryable: false,
@@ -203,6 +259,7 @@ export function classifyGeminiError(err: unknown, modelName = DEFAULT_GEMINI_MOD
     return {
       code: 'permission_denied',
       httpStatus: 403,
+      upstreamStatus: rawStatus,
       message:
         'The configured Gemini API key does not have permission to access this model or API. Please check your key permissions in Settings > Secrets.',
       retryable: false,
@@ -213,12 +270,14 @@ export function classifyGeminiError(err: unknown, modelName = DEFAULT_GEMINI_MOD
     const isQuota =
       lower.includes('quota') ||
       lower.includes('resource_exhausted') ||
-      lower.includes('exceeded') ||
-      lower.includes('billing');
+      lower.includes('billing') ||
+      lower.includes('exceeded your current quota') ||
+      lower.includes('daily limit');
     if (isQuota) {
       return {
         code: 'quota_exhausted',
         httpStatus: 429,
+        upstreamStatus: 429,
         message:
           'Gemini API quota has been exhausted for the active key. Requests are not retried automatically—please wait for quota reset or update your key tier in Settings > Secrets.',
         retryable: false,
@@ -227,9 +286,11 @@ export function classifyGeminiError(err: unknown, modelName = DEFAULT_GEMINI_MOD
     return {
       code: 'rate_limited',
       httpStatus: 429,
+      upstreamStatus: 429,
+      retryAfterMs,
       message:
-        'Gemini API rate limit reached temporarily. Please wait a moment before sending another request.',
-      retryable: false,
+        'Gemini API rate limit reached temporarily. Please wait a moment and try again.',
+      retryable: true,
     };
   }
 
@@ -237,6 +298,7 @@ export function classifyGeminiError(err: unknown, modelName = DEFAULT_GEMINI_MOD
     return {
       code: 'model_not_found',
       httpStatus: 404,
+      upstreamStatus: 404,
       message: `The requested Gemini model (${modelName}) was not found or is unavailable for the active key.`,
       retryable: false,
     };
@@ -246,6 +308,7 @@ export function classifyGeminiError(err: unknown, modelName = DEFAULT_GEMINI_MOD
     return {
       code: 'bad_request',
       httpStatus: 400,
+      upstreamStatus: 400,
       message: 'The AI request could not be processed with the provided input. Please check your request and try again.',
       retryable: false,
     };
@@ -253,9 +316,10 @@ export function classifyGeminiError(err: unknown, modelName = DEFAULT_GEMINI_MOD
 
   return {
     code: 'upstream_error',
-    httpStatus: 502,
+    httpStatus: rawStatus >= 500 && rawStatus <= 599 ? rawStatus : 502,
+    upstreamStatus: rawStatus,
     message: 'Unable to reach the Gemini API service right now. Please try again shortly.',
-    retryable: true,
+    retryable: rawStatus >= 500 || rawStatus === 0 || lower.includes('network') || lower.includes('econnreset') || lower.includes('fetch failed'),
   };
 }
 
@@ -364,13 +428,26 @@ export async function verifyGeminiConnectivity(force = false): Promise<GeminiHea
   }
 
   inflightVerify = (async () => {
+    const startedAt = Date.now();
+    const checkController = new AbortController();
     try {
-      const interaction = await ctx.ai.interactions.create({
-        model: DEFAULT_GEMINI_MODEL,
-        input: 'Reply with OK.',
-        store: false,
-        generation_config: { thinking_level: 'minimal' },
-      });
+      const interaction = await withAbortSignal(
+        ctx.ai.interactions.create(
+          {
+            model: DEFAULT_GEMINI_MODEL,
+            input: 'Reply with OK.',
+            store: false,
+            generation_config: { thinking_level: 'minimal' },
+          },
+          {
+            timeout_ms: 12_000,
+            retries: { strategy: 'none' },
+            signal: checkController.signal,
+          }
+        ),
+        checkController.signal,
+        12_000
+      );
       if (!interaction || (typeof interaction.output_text !== 'string' && !interaction.id)) {
         const fallbackErr = classifyGeminiError(new Error('Empty response from connectivity check'));
         recordGeminiFailure(ctx.keyHash, ctx.keySource, fallbackErr);
@@ -381,9 +458,12 @@ export async function verifyGeminiConnectivity(force = false): Promise<GeminiHea
     } catch (err: unknown) {
       const classified = classifyGeminiError(err);
       recordGeminiFailure(ctx.keyHash, ctx.keySource, classified);
-      console.error(`[gemini] connectivity check failed (${classified.code})`);
+      console.error(
+        `[gemini] connectivity check failed code=${classified.code} status=${classified.upstreamStatus ?? classified.httpStatus} durationMs=${Date.now() - startedAt}`
+      );
       return getGeminiStatusSnapshot();
     } finally {
+      checkController.abort();
       inflightVerify = null;
     }
   })();
@@ -503,45 +583,68 @@ function withAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal, timeoutMs
 }
 
 /**
- * Executes a Gemini SDK call with bounded exponential backoff for transient errors only.
- * Never retries invalid_key, permission_denied, quota_exhausted, bad_request, or model_not_found.
+ * Executes a Gemini SDK call with bounded exponential backoff + jitter for transient errors ONLY
+ * (408, transient 429 rate_limited, 5xx, incomplete response). Never retries quota_exhausted,
+ * invalid_key, permission_denied, bad_request, or model_not_found.
+ * Passes a combined per-attempt AbortSignal to the operation so timed-out requests abort cleanly.
  */
 export async function runGeminiWithRetry<T>(
-  operation: () => Promise<T>,
+  operation: (ctx: { attempt: number; signal: AbortSignal }) => Promise<T>,
   options: {
     modelName?: string;
     maxRetries?: number;
     baseDelayMs?: number;
     timeoutMs?: number;
     signal?: AbortSignal;
+    onAttempt?: (attempt: number) => void;
   } = {}
-): Promise<T> {
+): Promise<{ value: T; attempts: number }> {
   const modelName = options.modelName ?? DEFAULT_GEMINI_MODEL;
   const maxRetries = Math.max(0, Math.min(3, options.maxRetries ?? 2));
-  const baseDelayMs = options.baseDelayMs ?? 650;
+  const baseDelayMs = options.baseDelayMs ?? 700;
 
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (options.signal?.aborted) {
       throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
     }
+    options.onAttempt?.(attempt + 1);
+
+    const attemptController = new AbortController();
+    const onExternalAbort = () => attemptController.abort();
+    if (options.signal) {
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    const startedAt = Date.now();
     try {
-      return await withAbortSignal(operation(), options.signal, options.timeoutMs);
+      const value = await withAbortSignal(
+        operation({ attempt: attempt + 1, signal: attemptController.signal }),
+        attemptController.signal,
+        options.timeoutMs
+      );
+      return { value, attempts: attempt + 1 };
     } catch (err: unknown) {
+      attemptController.abort();
       lastErr = err;
-      if (isAbortError(err)) {
+      if (isAbortError(err) && options.signal?.aborted) {
         throw err;
       }
       const classified = classifyGeminiError(err, modelName);
-      // Strictly avoid retrying quota exhaustion, auth/permission errors, bad input, or missing models
-      const shouldRetry =
-        attempt < maxRetries &&
-        (classified.retryable || classified.code === 'upstream_error');
+      const shouldRetry = attempt < maxRetries && classified.retryable;
+      console.warn(
+        `[gemini] attempt=${attempt + 1}/${maxRetries + 1} model=${modelName} code=${classified.code} status=${classified.upstreamStatus ?? classified.httpStatus} durationMs=${Date.now() - startedAt} retry=${shouldRetry}`
+      );
       if (!shouldRetry) {
         throw err;
       }
-      const delayMs = Math.round(baseDelayMs * Math.pow(2, attempt) + Math.random() * 250);
+      const expDelay = Math.min(10_000, Math.round(baseDelayMs * Math.pow(2, attempt) + Math.random() * 300));
+      const delayMs = classified.retryAfterMs ? Math.max(expDelay, classified.retryAfterMs) : expDelay;
       await sleepWithAbort(delayMs, options.signal);
+    } finally {
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
   throw lastErr;

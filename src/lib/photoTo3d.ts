@@ -77,14 +77,16 @@ export function detectPhotoMime(file: File): PhotoMimeType | null {
   return null;
 }
 
+const SAFE_PASSTHROUGH_BYTES = 2_400_000;
+
 /**
- * Compresses and resizes a browser-uploaded image to a vision-friendly resolution
- * (max 1024px single/dual, 896px multi-angle) encoded as compact JPEG (quality 0.78)
- * so uploads stay fast and Gemini processes images with minimal latency.
+ * Preserves original uploaded image bytes, MIME type, quality, and aspect ratio whenever
+ * the file fits inside the safe transport limit (<= 2.4 MB). Only gently resizes oversized
+ * photos (max 1600px, quality 0.90, preserving exact aspect ratio) to prevent upload failures.
  */
 export async function preparePhotoUpload(
   file: File,
-  targetBatchSize = 1
+  _targetBatchSize = 1
 ): Promise<PhotoUploadItem> {
   const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const mime = detectPhotoMime(file);
@@ -112,10 +114,34 @@ export async function preparePhotoUpload(
     el.src = rawDataUrl;
   });
 
-  const maxEdge = targetBatchSize > 2 ? 896 : 1024;
-  const scale = Math.min(1, maxEdge / Math.max(img.width, img.height, 1));
-  const targetW = Math.max(1, Math.round(img.width * scale));
-  const targetH = Math.max(1, Math.round(img.height * scale));
+  const naturalWidth = img.naturalWidth || img.width;
+  const naturalHeight = img.naturalHeight || img.height;
+
+  // Preserve original quality, format, and aspect ratio untouched when already within safe upload size
+  if (file.size <= SAFE_PASSTHROUGH_BYTES) {
+    const commaIdx = rawDataUrl.indexOf(',');
+    const base64 = commaIdx >= 0 ? rawDataUrl.slice(commaIdx + 1) : '';
+    const finishedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    return {
+      id: `photo_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      name: file.name,
+      mimeType: mime,
+      dataUrl: rawDataUrl,
+      base64,
+      sizeBytes: file.size,
+      originalSizeBytes: file.size,
+      compressionMs: Math.max(1, Math.round(finishedAt - startedAt)),
+      skippedCompression: true,
+      width: naturalWidth,
+      height: naturalHeight,
+    };
+  }
+
+  // Gently downscale oversized images while preserving aspect ratio and high visual quality
+  const maxEdge = 1600;
+  const scale = Math.min(1, maxEdge / Math.max(naturalWidth, naturalHeight, 1));
+  const targetW = Math.max(1, Math.round(naturalWidth * scale));
+  const targetH = Math.max(1, Math.round(naturalHeight * scale));
 
   const canvas = document.createElement('canvas');
   canvas.width = targetW;
@@ -124,25 +150,35 @@ export async function preparePhotoUpload(
   if (!ctx) {
     throw new Error('Browser canvas is unavailable for image processing.');
   }
-  // Fill subtle white backdrop before JPEG draw in case of transparent PNG/WEBP
-  ctx.fillStyle = '#F6F4F0';
-  ctx.fillRect(0, 0, targetW, targetH);
+  if (mime === 'image/jpeg') {
+    ctx.fillStyle = '#F6F4F0';
+    ctx.fillRect(0, 0, targetW, targetH);
+  }
   ctx.drawImage(img, 0, 0, targetW, targetH);
 
-  // Use JPEG for almost all photographs (vastly smaller base64 payload & faster vision ingest)
-  const usePng = mime === 'image/png' && file.size < 180_000;
-  const outMime: PhotoMimeType = usePng ? 'image/png' : 'image/jpeg';
-  let quality = targetBatchSize > 3 ? 0.72 : 0.78;
-  let dataUrl = canvas.toDataURL(outMime, quality);
+  // Preserve WebP/PNG format when possible; fall back to high-quality JPEG only if oversized
+  let outMime: PhotoMimeType = mime;
+  let dataUrl =
+    outMime === 'image/png'
+      ? canvas.toDataURL('image/png')
+      : canvas.toDataURL(outMime, 0.9);
   let commaIdx = dataUrl.indexOf(',');
   let base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
 
-  // Extra step-down if still larger than ~480 KB decoded
-  if (!usePng && base64.length > 650_000) {
-    quality = 0.66;
-    dataUrl = canvas.toDataURL('image/jpeg', quality);
-    commaIdx = dataUrl.indexOf(',');
-    base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+  if (base64.length > 3_400_000) {
+    outMime = 'image/jpeg';
+    const jpgCanvas = document.createElement('canvas');
+    jpgCanvas.width = targetW;
+    jpgCanvas.height = targetH;
+    const jpgCtx = jpgCanvas.getContext('2d');
+    if (jpgCtx) {
+      jpgCtx.fillStyle = '#F6F4F0';
+      jpgCtx.fillRect(0, 0, targetW, targetH);
+      jpgCtx.drawImage(canvas, 0, 0);
+      dataUrl = jpgCanvas.toDataURL('image/jpeg', 0.9);
+      commaIdx = dataUrl.indexOf(',');
+      base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+    }
   }
 
   const estimatedBytes = Math.round((base64.length * 3) / 4);
@@ -157,6 +193,9 @@ export async function preparePhotoUpload(
     sizeBytes: estimatedBytes,
     originalSizeBytes: file.size,
     compressionMs: Math.max(1, Math.round(finishedAt - startedAt)),
+    skippedCompression: false,
+    width: targetW,
+    height: targetH,
   };
 }
 
@@ -450,6 +489,7 @@ export function buildEditableSceneFromPhotoSpec(
   const warnings: string[] = [...analysis.uncertaintyWarnings];
   const rawItems = Array.isArray(spec.items) ? spec.items : [];
   let rejectedCount = 0;
+  let deduplicatedCount = 0;
 
   rawItems.slice(0, 26).forEach((entry, idx) => {
     const it = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
@@ -480,11 +520,26 @@ export function buildEditableSceneFromPhotoSpec(
     if (typeof it.materialType === 'string' && VALID_MATERIAL_TYPES.has(it.materialType as MaterialType)) {
       baseItem.materialOverride = { materialType: it.materialType as MaterialType };
     }
-    items.push(clampItemToRoom(baseItem, dims));
+    const clamped = clampItemToRoom(baseItem, dims);
+    const isDuplicateOverlap = items.some(
+      (existing) =>
+        existing.assetId === clamped.assetId &&
+        Math.abs(existing.position.x - clamped.position.x) < 0.15 &&
+        Math.abs(existing.position.y - clamped.position.y) < 0.15 &&
+        Math.abs(existing.position.z - clamped.position.z) < 0.15
+    );
+    if (isDuplicateOverlap) {
+      deduplicatedCount += 1;
+      return;
+    }
+    items.push(clamped);
   });
 
   if (rejectedCount > 0) {
     warnings.push(`${rejectedCount} suggested object(s) did not match a valid 3D catalog asset and were omitted.`);
+  }
+  if (deduplicatedCount > 0) {
+    warnings.push(`${deduplicatedCount} duplicate overlapping object(s) were removed automatically.`);
   }
 
   const roomType: RoomCategory =
