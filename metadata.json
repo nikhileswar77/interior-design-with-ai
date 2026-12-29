@@ -1,0 +1,6 @@
+{
+  "name": "GRUHABUDDY",
+  "description": "Immersive AI-powered interior design studio for editable 3D rooms, curated furniture and materials, real-time visualization, and spatial planning.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

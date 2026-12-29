@@ -1,0 +1,99 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Cormorant Garamond", Georgia, "Times New Roman", serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-ivory: #F6F4F0;
+  --color-limestone: #EFECE6;
+  --color-stone-line: #E0DAD0;
+  --color-charcoal: #1C1B19;
+  --color-pewter: #5F5B53;
+  --color-olive: #565A42;
+  --color-olive-hover: #464A35;
+  --color-bronze: #8A7152;
+  --color-bronze-light: #B09878;
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+    --bg-canvas: #F6F4F0;
+    --bg-surface: #FFFFFF;
+    --bg-subtle: #EFECE6;
+    --border-hairline: #E0DAD0;
+    --text-primary: #1C1B19;
+    --text-secondary: #5F5B53;
+    --accent-olive: #565A42;
+    --accent-bronze: #8A7152;
+  }
+
+  .dark {
+    color-scheme: dark;
+    --bg-canvas: #131311;
+    --bg-surface: #1B1A17;
+    --bg-subtle: #24221E;
+    --border-hairline: #322F29;
+    --text-primary: #F2EFE9;
+    --text-secondary: #A6A096;
+    --accent-olive: #989F79;
+    --accent-bronze: #B59C7A;
+  }
+
+  html,
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-x: clip;
+  }
+
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
+
+  *:focus-visible {
+    outline: 2px solid var(--accent-olive);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Subtle architectural scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(138, 113, 82, 0.28);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(138, 113, 82, 0.5);
+}
+
+input[type="range"] {
+  accent-color: #565A42;
+}
+.dark input[type="range"] {
+  accent-color: #B59C7A;
+}
