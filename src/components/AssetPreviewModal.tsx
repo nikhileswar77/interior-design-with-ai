@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { Download, Plus, RotateCcw, X } from 'lucide-react';
+import { formatInr, usdToInr } from '../lib/currency';
 import { formatDimension } from '../lib/sceneLogic';
 import {
   buildPreviewGroup,
@@ -337,9 +338,9 @@ export function AssetPreviewModal({
               </dd>
             </div>
             <div>
-              <dt className="text-[11px] text-[#8E887E]">Est. Cost</dt>
+              <dt className="text-[11px] text-[#8E887E]">Estimated Price (INR)</dt>
               <dd className="mt-0.5 font-mono text-sm font-medium text-[#1C1B19] tabular-nums dark:text-[#F2EFE9]">
-                ${asset.priceUsd.toLocaleString()}
+                {formatInr(usdToInr(asset.priceUsd))}
               </dd>
             </div>
           </dl>

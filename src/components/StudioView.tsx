@@ -46,7 +46,15 @@ import {
   getAssetById,
 } from '../lib/catalog';
 import {
-  computeBudgetBreakdown,
+  formatInr,
+  getBudgetStatusLabel,
+  getItemUnitPriceInr,
+  hasCustomItemPrice,
+  usdToInr,
+} from '../lib/currency';
+import {
+  buildSceneBudgetJson,
+  computeBudgetBreakdownInr,
   detectItemCollisions,
   formatArea,
   formatDimension,
@@ -134,7 +142,9 @@ interface StudioViewProps {
   onUpdateItemVariant: (itemId: string, variantId: string, color: string, secondaryColor?: string) => void;
   onUpdateItemProps: (
     itemId: string,
-    patch: Partial<Pick<SceneItem, 'locked' | 'hidden' | 'groupId' | 'customPriceUsd'>>
+    patch: Partial<
+      Pick<SceneItem, 'locked' | 'hidden' | 'groupId' | 'customPriceUsd' | 'customPriceInr'>
+    >
   ) => void;
   onAlignItem: (itemId: string, target: AlignmentTarget) => void;
   onBatchUpdateItems: (
@@ -162,6 +172,7 @@ interface StudioViewProps {
   onImportCustomModel: (item: SceneItem) => void;
   onReplaceScene: (next: SceneDocument) => void;
   onOpenTwoStoreyDemo?: () => void;
+  onOpenCopilot?: () => void;
   sourcePhotoUrl?: string | null;
   activeMoodboard?: MoodboardDocument | null;
 }
@@ -178,12 +189,12 @@ const AI_DESIGN_STYLES = [
 ];
 
 const AI_QUICK_PROMPTS = [
-  'Change north wall to olive marble',
-  'Make the sofa charcoal leather',
-  'Add plants near the windows',
-  'Change the flooring to honed travertine',
-  'Create warm cinematic lighting',
-  'Design this room under $12,000',
+  'Change the wall colour to beige',
+  'Add a wardrobe beside the bed',
+  'Replace the sofa with an L-shaped sofa',
+  'Add warm ceiling lights',
+  'Make the interior more luxurious',
+  'Design this room under ₹5,00,000',
 ];
 
 const WALL_SURFACE_OPTIONS: { id: WallSurfaceType; label: string }[] = [
@@ -274,6 +285,7 @@ export function StudioView({
   onImportCustomModel,
   onReplaceScene,
   onOpenTwoStoreyDemo,
+  onOpenCopilot,
   sourcePhotoUrl,
   activeMoodboard,
 }: StudioViewProps) {
@@ -313,19 +325,24 @@ export function StudioView({
   const [showHistory, setShowHistory] = useState(false);
   const [viewpointName, setViewpointName] = useState('');
   const [includeInstallation, setIncludeInstallation] = useState(false);
-  const [targetBudgetInput, setTargetBudgetInput] = useState('22000');
+  const [targetBudgetInput, setTargetBudgetInput] = useState('500000');
+  const [showBudgetJson, setShowBudgetJson] = useState(false);
+  const [budgetJsonCopied, setBudgetJsonCopied] = useState(false);
   const [beforeSnapshot, setBeforeSnapshot] = useState<string | null>(null);
 
   const selectedItem = scene.items.find((i) => i.id === selectedItemId) ?? null;
   const selectedAsset = selectedItem ? getAssetById(selectedItem.assetId) : undefined;
   const selectedClearances = selectedItem ? getWallClearances(selectedItem, scene.dimensions) : null;
-  const parsedTargetBudget = Number(targetBudgetInput);
-  const budget = computeBudgetBreakdown(
+  const parsedTargetBudgetInr = Number(targetBudgetInput);
+  const budget = computeBudgetBreakdownInr(
     scene,
-    Number.isFinite(parsedTargetBudget) && parsedTargetBudget > 0 ? parsedTargetBudget : undefined,
+    Number.isFinite(parsedTargetBudgetInr) && parsedTargetBudgetInr > 0
+      ? parsedTargetBudgetInr
+      : undefined,
     includeInstallation
   );
-  const totalBudget = budget.totalUsd;
+  const budgetJson = buildSceneBudgetJson(budget);
+  const totalBudgetInr = budget.totalInr;
   const collisions = detectItemCollisions(scene);
   const selectedIsColliding = selectedItem ? collisions.collidingIds.includes(selectedItem.id) : false;
 
@@ -415,7 +432,7 @@ export function StudioView({
             className="min-w-0 w-full max-w-[170px] truncate rounded-sm border border-transparent bg-transparent px-1.5 py-1 text-sm font-medium text-[#1C1B19] hover:border-[#E0DAD0] focus:border-[#565A42] focus:bg-white sm:w-64 sm:max-w-none dark:text-[#F2EFE9] dark:hover:border-[#322F29] dark:focus:bg-[#131311]"
           />
           <span className="hidden shrink-0 text-xs text-[#5F5B53] tabular-nums lg:inline dark:text-[#A6A096]">
-            {formatDimension(scene.dimensions.width, unit)} × {formatDimension(scene.dimensions.length, unit)} · {formatArea(scene.dimensions.width * scene.dimensions.length, unit)} · Est. ${totalBudget.toLocaleString()}
+            {formatDimension(scene.dimensions.width, unit)} × {formatDimension(scene.dimensions.length, unit)} · {formatArea(scene.dimensions.width * scene.dimensions.length, unit)} · Est. {formatInr(totalBudgetInr)}
           </span>
         </div>
 
@@ -1698,7 +1715,7 @@ export function StudioView({
                       <div className="flex items-start justify-between gap-2">
                         <div>
                           <p className="text-[11px] capitalize text-[#8A7152] dark:text-[#B59C7A]">
-                            {selectedItem.category} · ${selectedItem.priceUsd.toLocaleString()}
+                            {selectedItem.category} · Est. {formatInr(getItemUnitPriceInr(selectedItem))}
                           </p>
                           <h3 className="font-display text-2xl font-medium text-[#1C1B19] dark:text-[#F2EFE9]">
                             {selectedItem.name}
@@ -2266,7 +2283,7 @@ export function StudioView({
                             (a) => Boolean(a.modelId) && a.id !== selectedItem.assetId
                           ).map((a) => (
                             <option key={a.id} value={a.id}>
-                              {a.name} (${a.priceUsd.toLocaleString()})
+                              {a.name} (Est. {formatInr(usdToInr(a.priceUsd))})
                             </option>
                           ))}
                         </select>
@@ -2569,7 +2586,7 @@ export function StudioView({
                               </p>
                               <p className="mt-0.5 font-mono text-[10px] text-[#5F5B53] tabular-nums dark:text-[#A6A096]">
                                 {formatDimension(asset.dimensions.width, unit)}×
-                                {formatDimension(asset.dimensions.depth, unit)} · ${asset.priceUsd.toLocaleString()}
+                                {formatDimension(asset.dimensions.depth, unit)} · Est. {formatInr(usdToInr(asset.priceUsd))}
                               </p>
                               {asset.variants.length > 1 && (
                                 <div className="mt-1.5 flex items-center gap-1.5">
@@ -2623,40 +2640,73 @@ export function StudioView({
                 </div>
               )}
 
-              {/* BUDGET & COST ESTIMATION TAB */}
+              {/* BUDGET & COST ESTIMATION TAB (INR ₹) */}
               {activeTab === 'budget' && (
                 <div className="space-y-5 text-xs">
                   <section>
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-[#1C1B19] dark:text-[#F2EFE9]">
+                        Budget Planner (₹ / INR)
+                      </span>
+                      <span
+                        className={`rounded-sm border px-2 py-0.5 text-[10px] font-medium ${
+                          budget.budgetStatus === 'budget_exceeded'
+                            ? 'border-[#D9A7A2] bg-[#FBECEB] text-[#9A3A31] dark:border-[#633A35] dark:bg-[#2C1E1C] dark:text-[#E59890]'
+                            : budget.budgetStatus === 'within_budget'
+                              ? 'border-[#B9C2A3] bg-[#F3F5EC] text-[#495136] dark:border-[#4C543A] dark:bg-[#1E2118] dark:text-[#C1CA9F]'
+                              : 'border-[#D8D1C6] bg-[#EFECE6] text-[#5F5B53] dark:border-[#3A362E] dark:bg-[#24221E] dark:text-[#A6A096]'
+                        }`}
+                      >
+                        {getBudgetStatusLabel(budget.budgetStatus)}
+                      </span>
+                    </div>
+
                     <label className="block">
                       <span className="text-[11px] font-medium text-[#5F5B53] dark:text-[#A6A096]">
-                        Target budget (USD)
+                        Maximum available budget (₹ INR)
                       </span>
                       <input
                         type="number"
                         min="1000"
-                        step="500"
+                        step="5000"
                         value={targetBudgetInput}
                         onChange={(e) => setTargetBudgetInput(e.target.value)}
+                        placeholder="e.g. 500000"
                         className="mt-1 w-full rounded-sm border border-[#D8D1C6] bg-white px-2.5 py-2 font-mono text-xs tabular-nums text-[#1C1B19] dark:border-[#3B3730] dark:bg-[#131311] dark:text-[#F2EFE9]"
                       />
                     </label>
 
-                    <div className="mt-4 space-y-2 border border-[#E0DAD0] bg-white p-3.5 dark:border-[#322F29] dark:bg-[#131311]">
+                    {/* Budget Exceeded Warning */}
+                    {budget.overBudget && budget.remainingInr !== undefined && (
+                      <div className="mt-3 flex items-start gap-2 rounded-sm border border-[#D9A7A2] bg-[#FBECEB] p-2.5 text-[11px] text-[#7D2B24] dark:border-[#633A35] dark:bg-[#2C1E1C] dark:text-[#E59890]">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <p>
+                          Budget exceeded by{' '}
+                          <span className="font-mono font-semibold tabular-nums">
+                            {formatInr(Math.abs(budget.remainingInr))}
+                          </span>
+                          . Review affordable alternatives below or adjust your maximum budget.
+                        </p>
+                      </div>
+                    )}
+
+                    {/* Core INR Summary Card */}
+                    <div className="mt-3 space-y-2 border border-[#E0DAD0] bg-white p-3.5 dark:border-[#322F29] dark:bg-[#131311]">
                       <div className="flex justify-between">
                         <span className="text-[#5F5B53] dark:text-[#A6A096]">Furniture & decor</span>
-                        <span className="font-mono tabular-nums">${budget.furnitureUsd.toLocaleString()}</span>
+                        <span className="font-mono tabular-nums">{formatInr(budget.furnitureInr)}</span>
                       </div>
                       <div className="flex justify-between">
                         <span className="text-[#5F5B53] dark:text-[#A6A096]">Lighting</span>
-                        <span className="font-mono tabular-nums">${budget.lightingUsd.toLocaleString()}</span>
+                        <span className="font-mono tabular-nums">{formatInr(budget.lightingInr)}</span>
                       </div>
                       <div className="flex justify-between">
                         <span className="text-[#5F5B53] dark:text-[#A6A096]">Flooring estimate</span>
-                        <span className="font-mono tabular-nums">${budget.flooringUsd.toLocaleString()}</span>
+                        <span className="font-mono tabular-nums">{formatInr(budget.flooringInr)}</span>
                       </div>
                       <div className="flex justify-between">
                         <span className="text-[#5F5B53] dark:text-[#A6A096]">Wall finish estimate</span>
-                        <span className="font-mono tabular-nums">${budget.wallFinishUsd.toLocaleString()}</span>
+                        <span className="font-mono tabular-nums">{formatInr(budget.wallFinishInr)}</span>
                       </div>
                       <label className="flex items-center justify-between border-t border-[#EFECE6] pt-2 text-[11px] text-[#5F5B53] dark:border-[#26241F] dark:text-[#A6A096] cursor-pointer">
                         <span className="flex items-center gap-1.5">
@@ -2668,13 +2718,19 @@ export function StudioView({
                           />
                           Est. installation (12%)
                         </span>
-                        <span className="font-mono tabular-nums">${budget.installationUsd.toLocaleString()}</span>
+                        <span className="font-mono tabular-nums">{formatInr(budget.installationInr)}</span>
                       </label>
                       <div className="flex justify-between border-t border-[#EFECE6] pt-2 font-medium text-[#1C1B19] dark:border-[#26241F] dark:text-[#F2EFE9]">
-                        <span>Estimated total</span>
-                        <span className="font-mono tabular-nums">${budget.totalUsd.toLocaleString()}</span>
+                        <span>Total estimated cost</span>
+                        <span className="font-mono tabular-nums">{formatInr(budget.totalInr)}</span>
                       </div>
-                      {budget.remainingUsd !== undefined && (
+                      {budget.targetBudgetInr !== undefined && (
+                        <div className="flex justify-between text-[11px] text-[#5F5B53] dark:text-[#A6A096]">
+                          <span>Maximum budget</span>
+                          <span className="font-mono tabular-nums">{formatInr(budget.targetBudgetInr)}</span>
+                        </div>
+                      )}
+                      {budget.remainingInr !== undefined && (
                         <div
                           className={`flex justify-between text-[11px] font-medium ${
                             budget.overBudget
@@ -2682,27 +2738,72 @@ export function StudioView({
                               : 'text-[#565A42] dark:text-[#B59C7A]'
                           }`}
                         >
-                          <span>{budget.overBudget ? 'Over budget' : 'Remaining budget'}</span>
+                          <span>{budget.overBudget ? 'Exceeded by' : 'Remaining budget'}</span>
                           <span className="font-mono tabular-nums">
-                            ${Math.abs(budget.remainingUsd).toLocaleString()}
+                            {formatInr(Math.abs(budget.remainingInr))}
                           </span>
                         </div>
                       )}
                     </div>
                     <p className="mt-2 text-[10px] leading-relaxed text-[#5F5B53] dark:text-[#A6A096]">
-                      Studio reference estimates unless overridden below with user-entered prices—not verified vendor quotes.
+                      All prices shown are <strong>Estimated Prices</strong> in INR (₹) calculated client-side—not verified vendor quotes.
                     </p>
                   </section>
 
-                  {/* User-Editable Item Price Overrides */}
+                  {/* Itemised Breakdown Table */}
+                  {budget.lineItems.length > 0 && (
+                    <section className="border-t border-[#E0DAD0] pt-4 dark:border-[#322F29]">
+                      <div className="mb-2 flex items-center justify-between">
+                        <h3 className="text-xs font-medium text-[#1C1B19] dark:text-[#F2EFE9]">
+                          Itemised breakdown
+                        </h3>
+                        <span className="text-[10px] text-[#8A7152] dark:text-[#B59C7A]">
+                          Estimated Prices
+                        </span>
+                      </div>
+                      <div className="overflow-x-auto border border-[#E0DAD0] bg-white dark:border-[#322F29] dark:bg-[#131311]">
+                        <table className="w-full text-left text-[10px]">
+                          <thead>
+                            <tr className="border-b border-[#EFECE6] text-[#5F5B53] dark:border-[#26241F] dark:text-[#A6A096]">
+                              <th className="px-2 py-1.5 font-medium">Item</th>
+                              <th className="px-1.5 py-1.5 text-center font-medium">Qty</th>
+                              <th className="px-1.5 py-1.5 text-right font-medium">Unit ₹</th>
+                              <th className="px-2 py-1.5 text-right font-medium">Total ₹</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#EFECE6] dark:divide-[#26241F]">
+                            {budget.lineItems.map((line) => (
+                              <tr key={line.key}>
+                                <td className="max-w-[110px] truncate px-2 py-1.5 text-[#1C1B19] dark:text-[#F2EFE9]">
+                                  {line.item}
+                                </td>
+                                <td className="px-1.5 py-1.5 text-center font-mono tabular-nums text-[#5F5B53] dark:text-[#A6A096]">
+                                  {line.quantity}
+                                </td>
+                                <td className="px-1.5 py-1.5 text-right font-mono tabular-nums text-[#5F5B53] dark:text-[#A6A096]">
+                                  {formatInr(line.unitPriceInr)}
+                                </td>
+                                <td className="px-2 py-1.5 text-right font-mono font-medium tabular-nums text-[#1C1B19] dark:text-[#F2EFE9]">
+                                  {formatInr(line.totalPriceInr)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </section>
+                  )}
+
+                  {/* User-Editable Item Price Overrides (INR) */}
                   {scene.items.length > 0 && (
                     <section className="border-t border-[#E0DAD0] pt-4 dark:border-[#322F29]">
                       <h3 className="text-xs font-medium text-[#1C1B19] dark:text-[#F2EFE9]">
-                        Item pricing (override USD)
+                        Item pricing (override ₹ INR)
                       </h3>
                       <div className="mt-2 max-h-44 space-y-1.5 overflow-y-auto pr-0.5">
                         {scene.items.map((item) => {
-                          const eff = item.customPriceUsd ?? item.priceUsd;
+                          const effInr = getItemUnitPriceInr(item);
+                          const isCustom = hasCustomItemPrice(item);
                           return (
                             <div
                               key={item.id}
@@ -2710,24 +2811,24 @@ export function StudioView({
                             >
                               <span className="min-w-0 flex-1 truncate text-[#5F5B53] dark:text-[#A6A096]">
                                 {item.name}
-                                {item.customPriceUsd !== undefined && (
+                                {isCustom && (
                                   <span className="ml-1 text-[9px] text-[#8A7152]">(custom)</span>
                                 )}
                               </span>
                               <input
                                 type="number"
                                 min="0"
-                                step="25"
-                                aria-label={`Custom price for ${item.name}`}
-                                value={eff}
+                                step="500"
+                                aria-label={`Custom INR price for ${item.name}`}
+                                value={effInr}
                                 onChange={(e) => {
                                   const val = Number(e.target.value);
                                   onUpdateItemProps(item.id, {
-                                    customPriceUsd:
+                                    customPriceInr:
                                       Number.isFinite(val) && val >= 0 ? Math.round(val) : undefined,
                                   });
                                 }}
-                                className="w-20 rounded-sm border border-[#D8D1C6] bg-white px-1.5 py-1 text-right font-mono text-[11px] tabular-nums text-[#1C1B19] dark:border-[#3B3730] dark:bg-[#131311] dark:text-[#F2EFE9]"
+                                className="w-24 rounded-sm border border-[#D8D1C6] bg-white px-1.5 py-1 text-right font-mono text-[11px] tabular-nums text-[#1C1B19] dark:border-[#3B3730] dark:bg-[#131311] dark:text-[#F2EFE9]"
                               />
                             </div>
                           );
@@ -2747,7 +2848,7 @@ export function StudioView({
                             <span className="capitalize">
                               {c.category} ({c.count})
                             </span>
-                            <span className="font-mono tabular-nums">${c.amountUsd.toLocaleString()}</span>
+                            <span className="font-mono tabular-nums">{formatInr(c.amountInr)}</span>
                           </div>
                         ))}
                       </div>
@@ -2757,21 +2858,28 @@ export function StudioView({
                   {budget.alternatives.length > 0 && (
                     <section className="border-t border-[#E0DAD0] pt-4 dark:border-[#322F29]">
                       <h3 className="text-xs font-medium text-[#1C1B19] dark:text-[#F2EFE9]">
-                        Lower-cost swaps
+                        {budget.overBudget ? 'Affordable alternatives (save now)' : 'Lower-cost swaps'}
                       </h3>
                       <div className="mt-2 space-y-2">
                         {budget.alternatives.map((alt) => (
                           <div
                             key={alt.existingItemId}
-                            className="border border-[#E0DAD0] bg-white p-2.5 dark:border-[#322F29] dark:bg-[#131311]"
+                            className={`border p-2.5 ${
+                              budget.overBudget
+                                ? 'border-[#D9A7A2] bg-[#FBECEB]/60 dark:border-[#633A35] dark:bg-[#2C1E1C]/60'
+                                : 'border-[#E0DAD0] bg-white dark:border-[#322F29] dark:bg-[#131311]'
+                            }`}
                           >
                             <p className="truncate font-medium text-[#1C1B19] dark:text-[#F2EFE9]">
-                              {alt.suggestedName}
+                              {alt.suggestedName}{' '}
+                              <span className="font-mono text-[10px] text-[#5F5B53] dark:text-[#A6A096]">
+                                ({formatInr(alt.suggestedPriceInr)})
+                              </span>
                             </p>
                             <p className="mt-0.5 text-[11px] text-[#5F5B53] dark:text-[#A6A096]">
                               Replaces {alt.existingName} · Save{' '}
                               <span className="font-mono tabular-nums text-[#565A42] dark:text-[#B59C7A]">
-                                ${alt.savingsUsd.toLocaleString()}
+                                {formatInr(alt.savingsInr)}
                               </span>
                             </p>
                             <button
@@ -2792,26 +2900,74 @@ export function StudioView({
                       </div>
                     </section>
                   )}
+
+                  {/* Copyable Structured Budget JSON */}
+                  <section className="border-t border-[#E0DAD0] pt-4 dark:border-[#322F29]">
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowBudgetJson((prev) => !prev)}
+                        className="text-[11px] font-medium text-[#8A7152] hover:underline dark:text-[#B59C7A] cursor-pointer"
+                      >
+                        {showBudgetJson ? 'Hide Budget JSON' : 'View Budget JSON (INR)'}
+                      </button>
+                      {showBudgetJson && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(JSON.stringify(budgetJson, null, 2));
+                            setBudgetJsonCopied(true);
+                            window.setTimeout(() => setBudgetJsonCopied(false), 1800);
+                          }}
+                          className="text-[10px] font-medium text-[#565A42] hover:underline dark:text-[#B59C7A] cursor-pointer"
+                        >
+                          {budgetJsonCopied ? 'Copied' : 'Copy JSON'}
+                        </button>
+                      )}
+                    </div>
+                    {showBudgetJson && (
+                      <pre className="mt-2 max-h-48 overflow-auto border border-[#E0DAD0] bg-[#F6F4F0] p-2.5 font-mono text-[10px] leading-relaxed text-[#1C1B19] dark:border-[#322F29] dark:bg-[#0F0F0E] dark:text-[#EAE6DE]">
+                        {JSON.stringify(budgetJson, null, 2)}
+                      </pre>
+                    )}
+                  </section>
                 </div>
               )}
 
-              {/* AI DESIGN ASSISTANT TAB */}
+              {/* AI INTERIOR DESIGN COPILOT TAB */}
               {activeTab === 'ai' && (
                 <div className="flex h-full flex-col">
-                  <div className="mb-3 flex items-center justify-between gap-2">
-                    <p className="text-[11px] text-[#5F5B53] dark:text-[#A6A096]">
-                      Direct scene-editing assistant powered by Gemini.
-                    </p>
-                    {hasOriginalSnapshot && (
-                      <button
-                        type="button"
-                        onClick={onRestoreOriginal}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[#565A42] hover:underline dark:text-[#B59C7A] whitespace-nowrap cursor-pointer"
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        Restore
-                      </button>
-                    )}
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-[11px] font-medium text-[#1C1B19] dark:text-[#F2EFE9]">
+                        AI Interior Design Copilot
+                      </p>
+                      <p className="text-[10px] text-[#5F5B53] dark:text-[#A6A096]">
+                        Multi-turn edits preview before applying to the 3D scene.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {onOpenCopilot && (
+                        <button
+                          type="button"
+                          onClick={onOpenCopilot}
+                          className="inline-flex items-center gap-1 rounded-sm border border-[#D8D1C6] bg-white px-2 py-1 text-[10px] font-medium text-[#565A42] hover:border-[#8A7152] dark:border-[#322F29] dark:bg-[#131311] dark:text-[#B59C7A] whitespace-nowrap cursor-pointer"
+                        >
+                          <Sparkles className="h-2.5 w-2.5" />
+                          Full Copilot
+                        </button>
+                      )}
+                      {hasOriginalSnapshot && (
+                        <button
+                          type="button"
+                          onClick={onRestoreOriginal}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[#565A42] hover:underline dark:text-[#B59C7A] whitespace-nowrap cursor-pointer"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Restore
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {/* 8 Design Style Presets */}
@@ -2836,7 +2992,7 @@ export function StudioView({
 
                   {/* Quick Suggestions */}
                   <div className="mb-3 flex flex-wrap gap-1">
-                    {AI_QUICK_PROMPTS.slice(0, 3).map((q) => (
+                    {AI_QUICK_PROMPTS.slice(0, 5).map((q) => (
                       <button
                         key={q}
                         type="button"
@@ -2853,7 +3009,7 @@ export function StudioView({
                   <div className="flex-1 space-y-3 overflow-y-auto py-2">
                     {aiMessages.length === 0 ? (
                       <div className="border border-dashed border-[#D8D1C6] p-4 text-xs leading-relaxed text-[#5F5B53] dark:border-[#322F29] dark:text-[#A6A096]">
-                        Ask to recolor walls, replace furniture, change flooring, adjust brightness, or redesign for a target budget. Every change validates against the 3D scene schema and can be undone.
+                        Ask Copilot to recolor walls, replace furniture, add warm lighting, or refine this space. Existing pieces are preserved unless replaced, and you approve each proposal before applying.
                       </div>
                     ) : (
                       aiMessages.map((msg) => (
@@ -2885,7 +3041,7 @@ export function StudioView({
                     )}
                     {aiBusy && (
                       <div className="text-xs text-[#5F5B53] dark:text-[#A6A096]">
-                        Updating 3D scene plan…
+                        Preparing validated 3D scene edits…
                       </div>
                     )}
                   </div>
@@ -2896,14 +3052,15 @@ export function StudioView({
                       type="text"
                       value={promptText}
                       onChange={(e) => setPromptText(e.target.value)}
+                      disabled={aiBusy}
                       placeholder="Describe a room change…"
-                      aria-label="Design assistant prompt"
-                      className="min-w-0 flex-1 rounded-sm border border-[#D8D1C6] bg-white px-2.5 py-2 text-xs text-[#1C1B19] placeholder:text-[#8E887E] dark:border-[#3B3730] dark:bg-[#131311] dark:text-[#F2EFE9]"
+                      aria-label="Design Copilot prompt"
+                      className="min-w-0 flex-1 rounded-sm border border-[#D8D1C6] bg-white px-2.5 py-2 text-xs text-[#1C1B19] placeholder:text-[#8E887E] disabled:opacity-60 dark:border-[#3B3730] dark:bg-[#131311] dark:text-[#F2EFE9]"
                     />
                     <button
                       type="submit"
                       disabled={aiBusy || !promptText.trim()}
-                      aria-label="Apply AI design instruction"
+                      aria-label="Send instruction to AI Copilot"
                       className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-sm bg-[#1C1B19] text-[#F6F4F0] hover:bg-[#565A42] disabled:opacity-40 dark:bg-[#F2EFE9] dark:text-[#131311] dark:hover:bg-[#B59C7A] cursor-pointer"
                     >
                       <Send className="h-3.5 w-3.5" />

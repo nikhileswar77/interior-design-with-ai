@@ -15,6 +15,7 @@ import { MoodboardView } from './components/MoodboardView';
 import { PlotPlannerView } from './components/PlotPlannerView';
 import { PreferencesView } from './components/PreferencesView';
 import { ProfileDashboardView } from './components/ProfileDashboardView';
+import { CopilotView } from './components/CopilotView';
 import { StudioView, type InspectorTab } from './components/StudioView';
 import { applyMoodboardToScene } from './lib/moodboard';
 import { syncActiveFloorIntoBuilding } from './lib/building';
@@ -64,6 +65,7 @@ const SECTION_HASHES: Record<AppSection, string> = {
   landing: '#/',
   dashboard: '#/dashboard',
   studio: '#/studio',
+  copilot: '#/copilot',
   templates: '#/templates',
   library: '#/library',
   projects: '#/projects',
@@ -80,6 +82,7 @@ function parseSectionFromLocation(): AppSection {
   const hash = window.location.hash.replace(/\/+$/, '').toLowerCase();
   if (hash === '#/dashboard') return 'dashboard';
   if (hash === '#/studio') return 'studio';
+  if (hash === '#/copilot') return 'copilot';
   if (hash === '#/templates') return 'templates';
   if (hash === '#/library') return 'library';
   if (hash === '#/projects') return 'projects';
@@ -406,7 +409,9 @@ export default function App() {
   const handleUpdateItemProps = useCallback(
     (
       itemId: string,
-      patch: Partial<Pick<SceneItem, 'locked' | 'hidden' | 'groupId' | 'customPriceUsd'>>
+      patch: Partial<
+        Pick<SceneItem, 'locked' | 'hidden' | 'groupId' | 'customPriceUsd' | 'customPriceInr'>
+      >
     ) => {
       setHistory((prev) =>
         pushHistory(prev, syncActiveFloorIntoBuilding({
@@ -703,6 +708,12 @@ export default function App() {
 
   const handleSendAiPrompt = useCallback(
     async (prompt: string) => {
+      if (aiBusy) return;
+      const historyPayload = aiMessages
+        .filter((m) => m.role === 'user' || m.role === 'assistant')
+        .slice(-8)
+        .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
+
       const userMsg: AiDesignMessage = {
         id: `msg_${Date.now()}_u`,
         role: 'user',
@@ -716,7 +727,7 @@ export default function App() {
         const res = await fetch('/api/ai-design', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt, scene: currentScene }),
+          body: JSON.stringify({ prompt, scene: currentScene, history: historyPayload }),
         });
         const data = (await res.json()) as {
           error?: string;
@@ -731,7 +742,7 @@ export default function App() {
             {
               id: `msg_${Date.now()}_e`,
               role: 'error',
-              content: data.error ?? 'Unable to apply AI design changes.',
+              content: data.error ?? 'Unable to prepare AI design changes.',
               timestamp: new Date().toISOString(),
             },
           ]);
@@ -757,16 +768,21 @@ export default function App() {
             budgetNote: data.budgetNote,
             count: validatedCommands.length,
           });
-          showToast('Previewing AI redesign — approve or cancel');
+          showToast('Previewing AI Copilot changes — click Apply to confirm');
         }
+
+        const assistantContent =
+          validatedCommands.length > 0
+            ? `${data.message ?? 'Proposed updates ready to review.'} (Previewing — click Apply changes to update your room.)`
+            : data.message ?? 'No valid 3D scene edits were generated for that instruction.';
 
         setAiMessages((prev) => [
           ...prev,
           {
             id: `msg_${Date.now()}_a`,
             role: 'assistant',
-            content: data.message ?? 'Proposed updates ready to review.',
-            commandsApplied: validatedCommands.length,
+            content: assistantContent,
+            commandsApplied: 0,
             commandSummaries: summaries,
             budgetNote: data.budgetNote,
             timestamp: new Date().toISOString(),
@@ -778,7 +794,7 @@ export default function App() {
           {
             id: `msg_${Date.now()}_e`,
             role: 'error',
-            content: 'Network error while reaching the AI Design Assistant.',
+            content: 'Network error while reaching the AI Interior Design Copilot.',
             timestamp: new Date().toISOString(),
           },
         ]);
@@ -786,7 +802,7 @@ export default function App() {
         setAiBusy(false);
       }
     },
-    [currentScene, commitScene]
+    [aiBusy, aiMessages, currentScene, showToast]
   );
 
   const handleRestoreOriginal = useCallback(() => {
@@ -879,6 +895,7 @@ export default function App() {
           onOpenCustomRoom={() => setCustomModalOpen(true)}
           onOpenScan={() => navigate('scan')}
           onOpenPhoto={() => navigate('photo')}
+          onOpenCopilot={() => navigate('copilot')}
           onOpenPlan={() => navigate('plan')}
           onOpenLibrary={() => navigate('library')}
           onOpenPreferences={() => navigate('preferences')}
@@ -914,6 +931,27 @@ export default function App() {
 
       {section === 'library' && (
         <AssetLibraryView unit={preferences.unit} onPlaceAsset={handlePlaceLibraryAsset} />
+      )}
+
+      {section === 'copilot' && (
+        <CopilotView
+          unit={preferences.unit}
+          darkTheme={preferences.theme === 'dark'}
+          onOpenInStudio={(scene) => {
+            loadSceneIntoStudio(scene, undefined, 'ai');
+            showToast('Opened AI Copilot 3D room in studio');
+          }}
+          onSaveProject={(scene, thumb) => {
+            const saved = projectRepository.saveProject(
+              scene,
+              undefined,
+              'AI Copilot design',
+              thumb
+            );
+            setProjects(projectRepository.listProjects());
+            showToast(`Saved "${saved.name}" in local browser storage`);
+          }}
+        />
       )}
 
       {section === 'photo' && (
@@ -1065,6 +1103,7 @@ export default function App() {
               showToast('Opened Two-Storey Architectural Residence');
             }
           }}
+          onOpenCopilot={() => navigate('copilot')}
           sourcePhotoUrl={sourcePhotoUrl}
           activeMoodboard={activeMoodboard}
         />

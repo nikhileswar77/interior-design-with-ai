@@ -12,6 +12,7 @@ import {
 } from '../three/customModelLoader';
 import { detectSoftwareGl, frameCameraOnObject } from '../three/assetEngine';
 import { disposeGroup } from '../three/furniture';
+import { inrToUsd } from '../lib/currency';
 import { saveCustomModelBinary } from '../lib/modelStore';
 import type { AssetCategory, CustomModelFormat, SceneItem } from '../types/scene';
 
@@ -211,7 +212,8 @@ export function ImportModelModal({ open, onClose, onConfirmImport }: ImportModel
         storedAt: new Date().toISOString(),
       });
 
-      const parsedPrice = Number(priceUsd);
+      const parsedPriceInr = Number(priceUsd);
+      const safeInr = Number.isFinite(parsedPriceInr) && parsedPriceInr >= 0 ? Math.round(parsedPriceInr) : 0;
       const item: SceneItem = {
         id: `item_${modelId}`,
         assetId: modelId,
@@ -225,7 +227,8 @@ export function ImportModelModal({ open, onClose, onConfirmImport }: ImportModel
         color: '#D7CFC2',
         originalColor: '#D7CFC2',
         dimensions: { ...parsedInfo.dimensions },
-        priceUsd: Number.isFinite(parsedPrice) && parsedPrice >= 0 ? Math.round(parsedPrice) : 0,
+        priceUsd: inrToUsd(safeInr),
+        customPriceInr: safeInr,
         customModel: {
           id: modelId,
           fileName: parsedInfo.fileName,
@@ -358,13 +361,14 @@ export function ImportModelModal({ open, onClose, onConfirmImport }: ImportModel
                 </label>
 
                 <label className="block">
-                  <span className="font-medium text-[#5F5B53] dark:text-[#A6A096]">Est. cost (USD)</span>
+                  <span className="font-medium text-[#5F5B53] dark:text-[#A6A096]">Est. cost (₹ INR)</span>
                   <input
                     type="number"
                     min="0"
-                    step="25"
+                    step="500"
                     value={priceUsd}
                     onChange={(e) => setPriceUsd(e.target.value)}
+                    placeholder="e.g. 15000"
                     className="mt-1 w-full rounded-sm border border-[#D8D1C6] bg-white px-2.5 py-2 font-mono text-xs tabular-nums text-[#1C1B19] dark:border-[#3B3730] dark:bg-[#131311] dark:text-[#F2EFE9]"
                   />
                 </label>

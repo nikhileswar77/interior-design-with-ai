@@ -305,8 +305,10 @@ export interface SceneItem {
   locked?: boolean;
   hidden?: boolean;
   groupId?: string;
-  /** User-entered override price in USD (distinguished from studio reference estimate) */
+  /** User-entered override price in USD (legacy compatibility) */
   customPriceUsd?: number;
+  /** User-entered override price in INR (₹) — preferred default currency */
+  customPriceInr?: number;
 }
 
 export interface CameraViewpoint {
@@ -417,6 +419,7 @@ export interface ProjectRecord {
 export interface UserPreferences {
   theme: 'light' | 'dark';
   unit: MeasurementUnit;
+  currency?: 'INR';
   defaultRenderQuality: RenderQuality;
   showDimensionsGrid: boolean;
   snapToGrid: boolean;
@@ -430,13 +433,29 @@ export interface BudgetAlternative {
   existingItemId: string;
   existingName: string;
   existingPriceUsd: number;
+  existingPriceInr: number;
   suggestedAssetId: string;
   suggestedName: string;
   suggestedPriceUsd: number;
+  suggestedPriceInr: number;
   savingsUsd: number;
+  savingsInr: number;
+}
+
+export interface BudgetLineItem {
+  key: string;
+  item: string;
+  category: string;
+  quantity: number;
+  unitPriceInr: number;
+  totalPriceInr: number;
+  priceType: 'estimated' | 'custom';
+  itemIds: string[];
 }
 
 export interface BudgetBreakdown {
+  currency: 'INR';
+  currencySymbol: '₹';
   furnitureUsd: number;
   flooringUsd: number;
   wallFinishUsd: number;
@@ -445,8 +464,18 @@ export interface BudgetBreakdown {
   totalUsd: number;
   targetBudgetUsd?: number;
   remainingUsd?: number;
+  furnitureInr: number;
+  flooringInr: number;
+  wallFinishInr: number;
+  lightingInr: number;
+  installationInr: number;
+  totalInr: number;
+  targetBudgetInr?: number;
+  remainingInr?: number;
+  budgetStatus: 'within_budget' | 'budget_exceeded' | 'no_budget_set';
   overBudget: boolean;
-  byCategory: { category: string; amountUsd: number; count: number }[];
+  lineItems: BudgetLineItem[];
+  byCategory: { category: string; amountUsd: number; amountInr: number; count: number }[];
   alternatives: BudgetAlternative[];
 }
 
@@ -838,6 +867,128 @@ export interface StairValidationResult {
   footprintDepth: number;
   openingRect: { x: number; z: number; width: number; depth: number };
   warnings: string[];
+}
+
+export type CopilotStage = 'discovery' | 'refining' | 'plan_ready' | 'editing';
+
+export type CopilotSuggestionCategory =
+  | 'style'
+  | 'wall'
+  | 'flooring'
+  | 'ceiling'
+  | 'furniture'
+  | 'lighting'
+  | 'decor'
+  | 'material';
+
+export type CopilotSuggestionStatus = 'pending' | 'accepted' | 'rejected' | 'modified';
+
+export interface CopilotSuggestion {
+  id: string;
+  category: CopilotSuggestionCategory;
+  title: string;
+  value: string;
+  rationale: string;
+  colorHex?: string;
+  assetId?: string;
+  floorMaterialId?: FlooringMaterialId;
+  wallFinishId?: WallFinishId;
+  wallSurfaceType?: WallSurfaceType;
+  ceilingFinishId?: CeilingFinishId;
+  lightingPreset?: LightingPreset;
+  estimatedPriceUsd?: number;
+  estimatedPriceInr?: number;
+  status: CopilotSuggestionStatus;
+  userNote?: string;
+}
+
+export interface CopilotPreferences {
+  roomType?: RoomCategory;
+  width?: number;
+  length?: number;
+  height?: number;
+  style?: string;
+  budgetUsd?: number;
+  budgetInr?: number;
+  preferredColors: string[];
+  colorDescription?: string;
+  furniturePreferences: string[];
+  lightingPreference?: LightingPreset;
+  lightingNotes?: string;
+  materialPreferences: string[];
+  notes?: string;
+}
+
+export interface CopilotPlanFurnitureItem {
+  id: string;
+  assetId: string;
+  name: string;
+  category: AssetCategory;
+  placementNote: string;
+  finishNote?: string;
+  colorHex?: string;
+  estimatedPriceUsd: number;
+  estimatedPriceInr: number;
+  quantity: number;
+}
+
+export interface CopilotDesignPlan {
+  id: string;
+  title: string;
+  roomType: RoomCategory;
+  dimensions: RoomDimensions;
+  style: string;
+  summary: string;
+  colorPalette: { role: string; name: string; hex: string }[];
+  materials: {
+    wallColor: string;
+    wallFinishId: WallFinishId;
+    wallSurfaceType: WallSurfaceType;
+    floorMaterialId: FlooringMaterialId;
+    floorNote?: string;
+    ceilingFinishId: CeilingFinishId;
+    ceilingColor: string;
+  };
+  lighting: {
+    preset: LightingPreset;
+    warmthNote: string;
+    fixturesNote?: string;
+  };
+  openings: PhotoDetectedOpening[];
+  furniture: CopilotPlanFurnitureItem[];
+  decorNotes: string[];
+  targetBudgetUsd?: number;
+  targetBudgetInr?: number;
+  estimatedTotalUsd: number;
+  estimatedTotalInr: number;
+  remainingBudgetInr?: number;
+  budgetStatus?: 'within_budget' | 'budget_exceeded' | 'no_budget_set';
+  pricingAvailable: boolean;
+  approved: boolean;
+  approvedAt?: string;
+  updatedAt: string;
+}
+
+export interface CopilotChatMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'error';
+  content: string;
+  stage?: CopilotStage;
+  quickReplies?: string[];
+  suggestions?: CopilotSuggestion[];
+  commandsApplied?: number;
+  commandSummaries?: string[];
+  timestamp: string;
+}
+
+export interface CopilotSessionState {
+  messages: CopilotChatMessage[];
+  stage: CopilotStage;
+  preferences: CopilotPreferences;
+  suggestions: CopilotSuggestion[];
+  plan: CopilotDesignPlan | null;
+  generatedSceneId?: string;
+  updatedAt: string;
 }
 
 

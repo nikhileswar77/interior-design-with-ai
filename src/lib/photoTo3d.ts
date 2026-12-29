@@ -6,6 +6,7 @@ import {
   WALL_PALETTE,
   getAssetById,
 } from './catalog';
+import { formatInr, usdToInr } from './currency';
 import { clamp, clampItemToRoom, createSceneItemFromAsset, isValidHexColor } from './sceneLogic';
 import type {
   CeilingFinishId,
@@ -613,7 +614,7 @@ export function listCatalogSummaryForPrompt(): string {
   return ASSET_CATALOG.filter((a) => Boolean(a.modelId))
     .map(
       (a) =>
-        `${a.id} | ${a.category} | "${a.name}" | $${a.priceUsd} | ${a.dimensions.width}x${a.dimensions.depth}x${a.dimensions.height}m`
+        `${a.id} | ${a.category} | "${a.name}" | est.${formatInr(usdToInr(a.priceUsd))} | ${a.dimensions.width}x${a.dimensions.depth}x${a.dimensions.height}m`
     )
     .join('\n');
 }
@@ -625,12 +626,12 @@ export function buildCompactAnalysisCatalog(): string {
     .join(', ');
 }
 
-/** Compact catalog string with dimensions & price for fast scene JSON generation. */
+/** Compact catalog string with dimensions & estimated INR price for fast scene JSON generation. */
 export function buildCompactCatalogForPrompt(): string {
   return ASSET_CATALOG.filter((a) => Boolean(a.modelId))
     .map(
       (a) =>
-        `${a.id}|${a.category}|${a.dimensions.width}x${a.dimensions.depth}x${a.dimensions.height}|$${a.priceUsd}`
+        `${a.id}|${a.category}|${a.dimensions.width}x${a.dimensions.depth}x${a.dimensions.height}|est.${formatInr(usdToInr(a.priceUsd))}`
     )
     .join('\n');
 }

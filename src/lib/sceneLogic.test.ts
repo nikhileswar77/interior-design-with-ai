@@ -4,9 +4,11 @@ import {
   alignItemToWall,
   applyCommand,
   applyCommands,
+  buildSceneBudgetJson,
   calculatePlotPlan,
   clampItemToRoom,
   computeBudgetBreakdown,
+  computeBudgetBreakdownInr,
   createCustomRoomScene,
   createHistory,
   detectItemCollisions,
@@ -21,6 +23,8 @@ import {
   undoHistory,
   validateDesignCommand,
 } from './sceneLogic';
+import { buildBudgetSummaryJson, formatInr, usdToInr } from './currency';
+import { computeCopilotPlanBudget, getAffordableAlternativesForPlanItem } from './copilot';
 import type { SceneDocument } from '../types/scene';
 
 function makeBaseScene(): SceneDocument {
@@ -232,3 +236,121 @@ test('computeBudgetBreakdown honors customPriceUsd and 12% installation toggle',
   assert.equal(withInstall.totalUsd, withoutInstall.totalUsd + withInstall.installationUsd);
 });
 
+test('formatInr uses Indian number formatting with ₹ symbol', () => {
+  assert.equal(formatInr(150000), '₹1,50,000');
+  assert.equal(formatInr(50000), '₹50,000');
+  assert.equal(formatInr(1234567), '₹12,34,567');
+  assert.equal(formatInr(-5000), '-₹5,000');
+});
+
+test('buildBudgetSummaryJson matches exact requested INR JSON schema and calculates totals accurately', () => {
+  const within = buildBudgetSummaryJson(
+    [{ item: 'Study table', quantity: 1, price_inr: 4500 }],
+    50000
+  );
+  assert.deepEqual(within, {
+    currency: 'INR',
+    currency_symbol: '₹',
+    user_budget_inr: 50000,
+    recommendations: [
+      {
+        item: 'Study table',
+        quantity: 1,
+        price_inr: 4500,
+        price_type: 'estimated',
+      },
+    ],
+    total_cost_inr: 4500,
+    remaining_budget_inr: 45500,
+    budget_status: 'within_budget',
+  });
+
+  const exceeded = buildBudgetSummaryJson(
+    [
+      { item: 'Sofa', quantity: 2, price_inr: 35000 },
+      { item: 'Coffee table', quantity: 1, price_inr: 15000 },
+    ],
+    50000
+  );
+  assert.equal(exceeded.total_cost_inr, 85000);
+  assert.equal(exceeded.remaining_budget_inr, -35000);
+  assert.equal(exceeded.budget_status, 'budget_exceeded');
+});
+
+test('computeBudgetBreakdownInr recalculates on add, duplicate, remove, customPriceInr, and suggests alternatives', () => {
+  const empty = makeBaseScene();
+  const baseBudget = computeBudgetBreakdownInr(empty, 150000, false);
+  assert.equal(baseBudget.currency, 'INR');
+  assert.equal(baseBudget.currencySymbol, '₹');
+  assert.equal(baseBudget.furnitureInr, 0);
+
+  const withSofa = applyCommand(empty, { type: 'add_item', assetId: 'asset_sofa_l' });
+  const afterAdd = computeBudgetBreakdownInr(withSofa, 150000, false);
+  assert.ok(afterAdd.furnitureInr > 0);
+  assert.equal(afterAdd.totalInr, afterAdd.furnitureInr + afterAdd.flooringInr + afterAdd.wallFinishInr + afterAdd.lightingInr);
+  assert.equal(afterAdd.overBudget, true);
+  assert.equal(afterAdd.budgetStatus, 'budget_exceeded');
+  assert.ok(afterAdd.alternatives.length > 0);
+  for (let i = 1; i < afterAdd.alternatives.length; i++) {
+    assert.ok(afterAdd.alternatives[i - 1].savingsInr >= afterAdd.alternatives[i].savingsInr);
+  }
+
+  const sofaId = withSofa.items[0].id;
+  const dupRes = duplicateSceneItem(withSofa, sofaId);
+  const afterDup = computeBudgetBreakdownInr(dupRes.scene, 1500000, false);
+  assert.equal(afterDup.budgetStatus, 'within_budget');
+  assert.equal(afterDup.remainingInr, 1500000 - afterDup.totalInr);
+  const sofaLine = afterDup.lineItems.find((li) => li.item.toLowerCase().includes('sofa'));
+  assert.ok(sofaLine);
+  assert.equal(sofaLine.quantity, 2);
+  assert.equal(sofaLine.totalPriceInr, sofaLine.unitPriceInr * 2);
+
+  const json = buildSceneBudgetJson(afterDup);
+  assert.equal(json.currency, 'INR');
+  assert.equal(json.currency_symbol, '₹');
+  assert.equal(json.total_cost_inr, afterDup.totalInr);
+  assert.equal(json.remaining_budget_inr, afterDup.remainingInr);
+
+  const customScene: SceneDocument = {
+    ...withSofa,
+    items: withSofa.items.map((it) => ({ ...it, customPriceInr: 42000 })),
+  };
+  const customBudget = computeBudgetBreakdownInr(customScene, 1000000, false);
+  assert.equal(customBudget.furnitureInr, 42000);
+
+  const afterRemove = computeBudgetBreakdownInr(
+    applyCommand(withSofa, { type: 'remove_item', itemId: sofaId }),
+    1000000,
+    false
+  );
+  assert.equal(afterRemove.furnitureInr, 0);
+  assert.equal(afterRemove.totalInr, baseBudget.totalInr);
+});
+
+test('computeCopilotPlanBudget computes deterministic INR totals and finds cheaper alternatives', () => {
+  const sofaPriceInr = usdToInr(3850);
+  const planItems = [
+    {
+      id: 'pf_1',
+      assetId: 'asset_sofa_l',
+      name: 'L-Shaped Modular Sofa',
+      category: 'sofas' as const,
+      quantity: 2,
+      estimatedPriceUsd: 3850,
+      estimatedPriceInr: sofaPriceInr,
+      placementNote: 'Primary seating along north wall',
+    },
+  ];
+  const calc = computeCopilotPlanBudget(planItems, 200000);
+  assert.equal(calc.estimatedTotalInr, sofaPriceInr * 2);
+  assert.equal(calc.remainingBudgetInr, 200000 - sofaPriceInr * 2);
+  assert.equal(calc.budgetStatus, 'budget_exceeded');
+  assert.equal(calc.budgetJson.currency, 'INR');
+  assert.equal(calc.budgetJson.currency_symbol, '₹');
+  assert.equal(calc.budgetJson.total_cost_inr, sofaPriceInr * 2);
+
+  const alts = getAffordableAlternativesForPlanItem(planItems[0]);
+  assert.ok(alts.length > 0);
+  assert.ok(alts[0].priceInr < sofaPriceInr);
+  assert.equal(alts[0].savingsInr, sofaPriceInr - alts[0].priceInr);
+});

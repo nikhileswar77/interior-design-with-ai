@@ -6,6 +6,12 @@ import {
   LIGHTING_PRESETS,
   WALL_PALETTE,
 } from '../lib/catalog';
+import {
+  formatInr,
+  getBudgetStatusLabel,
+  getItemUnitPriceInr,
+  hasCustomItemPrice,
+} from '../lib/currency';
 import { generateDesignReportPdf } from '../lib/pdfReport';
 import type {
   BudgetBreakdown,
@@ -114,18 +120,15 @@ function buildPresentationReportHtml(
       ? `<tr><td colspan="5" class="muted">No visible items in room.</td></tr>`
       : visibleItems
           .map((item) => {
-            const hasCustom =
-              typeof item.customPriceUsd === 'number' &&
-              Number.isFinite(item.customPriceUsd) &&
-              item.customPriceUsd >= 0;
-            const effPrice = hasCustom ? item.customPriceUsd! : item.priceUsd;
+            const hasCustom = hasCustomItemPrice(item);
+            const effInr = getItemUnitPriceInr(item);
             const dims = `${item.dimensions.width.toFixed(2)}×${item.dimensions.depth.toFixed(2)}×${item.dimensions.height.toFixed(2)} m`;
             return `<tr>
               <td><strong>${escapeHtml(item.name)}</strong>${item.locked ? ' <span class="tag">Locked</span>' : ''}</td>
               <td class="cap">${escapeHtml(item.category)}</td>
               <td class="mono">${dims}</td>
-              <td>${hasCustom ? 'User-entered' : 'Estimated'}</td>
-              <td class="mono right">$${Math.round(effPrice).toLocaleString()}</td>
+              <td>${hasCustom ? 'User-entered' : 'Estimated Price'}</td>
+              <td class="mono right">${formatInr(effInr)}</td>
             </tr>`;
           })
           .join('');
@@ -137,14 +140,15 @@ function buildPresentationReportHtml(
   });
 
   const targetRow =
-    budget.targetBudgetUsd !== undefined
-      ? `<div class="sum-row"><span>Target budget</span><span class="mono">$${budget.targetBudgetUsd.toLocaleString()}</span></div>
-         <div class="sum-row ${budget.overBudget ? 'over' : 'ok'}"><span>${budget.overBudget ? 'Over budget by' : 'Remaining under target'}</span><span class="mono">$${Math.abs(budget.remainingUsd ?? 0).toLocaleString()}</span></div>`
+    budget.targetBudgetInr !== undefined
+      ? `<div class="sum-row"><span>Maximum budget</span><span class="mono">${formatInr(budget.targetBudgetInr)}</span></div>
+         <div class="sum-row"><span>Budget status</span><span>${getBudgetStatusLabel(budget.budgetStatus)}</span></div>
+         <div class="sum-row ${budget.overBudget ? 'over' : 'ok'}"><span>${budget.overBudget ? 'Exceeded by' : 'Remaining budget'}</span><span class="mono">${formatInr(Math.abs(budget.remainingInr ?? 0))}</span></div>`
       : '';
 
   const installRow =
-    budget.installationUsd > 0
-      ? `<div class="sum-row"><span>Estimated installation (12%)</span><span class="mono">$${budget.installationUsd.toLocaleString()}</span></div>`
+    budget.installationInr > 0
+      ? `<div class="sum-row"><span>Estimated installation (12%)</span><span class="mono">${formatInr(budget.installationInr)}</span></div>`
       : '';
 
   return `<!doctype html>
@@ -232,24 +236,24 @@ function buildPresentationReportHtml(
           <th>Category</th>
           <th>Dimensions (W×D×H)</th>
           <th>Price Source</th>
-          <th class="right">Amount (USD)</th>
+          <th class="right">Est. Amount (₹ INR)</th>
         </tr>
       </thead>
       <tbody>${rowsHtml}</tbody>
     </table>
 
     <section class="summary">
-      <div class="sum-row"><span>Furniture</span><span class="mono">$${budget.furnitureUsd.toLocaleString()}</span></div>
-      <div class="sum-row"><span>Lighting</span><span class="mono">$${budget.lightingUsd.toLocaleString()}</span></div>
-      <div class="sum-row"><span>Flooring (${floorArea} m²)</span><span class="mono">$${budget.flooringUsd.toLocaleString()}</span></div>
-      <div class="sum-row"><span>Wall finishes</span><span class="mono">$${budget.wallFinishUsd.toLocaleString()}</span></div>
+      <div class="sum-row"><span>Furniture &amp; decor</span><span class="mono">${formatInr(budget.furnitureInr)}</span></div>
+      <div class="sum-row"><span>Lighting</span><span class="mono">${formatInr(budget.lightingInr)}</span></div>
+      <div class="sum-row"><span>Flooring (${floorArea} m²)</span><span class="mono">${formatInr(budget.flooringInr)}</span></div>
+      <div class="sum-row"><span>Wall finishes</span><span class="mono">${formatInr(budget.wallFinishInr)}</span></div>
       ${installRow}
-      <div class="sum-row sum-total"><span>Total estimated</span><span class="mono">$${budget.totalUsd.toLocaleString()}</span></div>
+      <div class="sum-row sum-total"><span>Total estimated cost</span><span class="mono">${formatInr(budget.totalInr)}</span></div>
       ${targetRow}
     </section>
 
     <p class="note">
-      Image captured with real-time WebGL PBR rasterization and ACES Filmic tone mapping (not offline ray tracing). Prices labeled "Estimated" are indicative studio estimates; user-entered overrides are marked accordingly. Open this file in any browser and use Print → Save as PDF for client sharing.
+      Image captured with real-time WebGL PBR rasterization and ACES Filmic tone mapping (not offline ray tracing). All prices labeled "Estimated Prices" are indicative estimates in Indian Rupees (₹ INR) calculated application-side and are not verified market or vendor quotes. Open this file in any browser and use Print → Save as PDF for client sharing.
     </p>
   </main>
 </body>

@@ -5,6 +5,7 @@ import {
   WALL_PALETTE,
   getAssetById,
 } from './catalog';
+import { formatInr, usdToInr } from './currency';
 import { applyCommand, clampItemToRoom, findOpenPlacementSpot, isValidHexColor } from './sceneLogic';
 import type {
   AssetCatalogItem,
@@ -569,8 +570,8 @@ export function buildCuratedMoodboard(params: MoodboardRequestParams): Moodboard
   ];
 
   const budgetNote = params.budgetUsd
-    ? `Reference target: $${params.budgetUsd.toLocaleString()} (prices labeled estimated).`
-    : 'Studio-curated pairings using real assets from the GRUHABUDDY catalog.';
+    ? `Reference target: ${formatInr(usdToInr(params.budgetUsd))} (Estimated Prices).`
+    : 'Studio-curated pairings using real assets from the GRUHABUDDY catalog (Estimated Prices in ₹ INR).';
 
   return {
     id: `mb_cur_${Date.now().toString(36)}`,

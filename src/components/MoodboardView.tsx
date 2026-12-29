@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { LIGHTING_PRESETS, getAssetById } from '../lib/catalog';
+import { formatInr, inrToUsd, usdToInr } from '../lib/currency';
 import {
   KIND_LABELS,
   MOODBOARD_COLOR_SWATCHES,
@@ -47,7 +48,7 @@ export function MoodboardView({
   );
   const [customHex, setCustomHex] = useState('#6E7358');
   const [budgetInput, setBudgetInput] = useState(
-    currentMoodboard?.budgetUsd ? String(currentMoodboard.budgetUsd) : '18000'
+    currentMoodboard?.budgetUsd ? String(usdToInr(currentMoodboard.budgetUsd)) : '300000'
   );
   const [notes, setNotes] = useState('');
   const [placeAssets, setPlaceAssets] = useState(true);
@@ -77,7 +78,7 @@ export function MoodboardView({
 
   const parsedBudget = Number(budgetInput);
   const validBudget =
-    Number.isFinite(parsedBudget) && parsedBudget > 0 ? Math.round(parsedBudget) : undefined;
+    Number.isFinite(parsedBudget) && parsedBudget > 0 ? inrToUsd(parsedBudget) : undefined;
 
   const handleGenerateAi = async () => {
     setBusy(true);
@@ -156,8 +157,15 @@ export function MoodboardView({
     onSaveMoodboard(updated);
   };
 
-  const totalEstimated =
-    board?.elements.reduce((sum, el) => sum + (el.estimatedPriceUsd ?? 0), 0) ?? 0;
+  const totalEstimatedInr =
+    board?.elements.reduce(
+      (sum, el) => sum + (el.estimatedPriceUsd ? usdToInr(el.estimatedPriceUsd) : 0),
+      0
+    ) ?? 0;
+  const maxBudgetInr =
+    Number.isFinite(parsedBudget) && parsedBudget > 0 ? Math.round(parsedBudget) : undefined;
+  const isOverBudget =
+    typeof maxBudgetInr === 'number' && maxBudgetInr > 0 && totalEstimatedInr > maxBudgetInr;
   const replacementOptions = replacingElement ? getReplacementOptions(replacingElement.kind) : [];
 
   return (
@@ -287,14 +295,14 @@ export function MoodboardView({
 
           <div className="space-y-4 border-t border-[#EFECE6] pt-5 dark:border-[#2B2823]">
             <label className="block text-xs font-medium tracking-[0.08em] text-[#8A7152] uppercase dark:text-[#B59C7A]">
-              Target Budget (USD, optional)
+              Maximum Budget (₹ INR, optional)
               <input
                 type="number"
                 min="1000"
-                step="500"
+                step="5000"
                 value={budgetInput}
                 onChange={(e) => setBudgetInput(e.target.value)}
-                placeholder="e.g. 18000"
+                placeholder="e.g. 300000"
                 className="mt-2 w-full rounded-sm border border-[#D8D1C6] bg-[#F9F7F3] px-3 py-2 font-mono text-sm font-normal normal-case tracking-normal text-[#1C1B19] dark:border-[#3B3730] dark:bg-[#131311] dark:text-[#F2EFE9]"
               />
             </label>
@@ -381,11 +389,24 @@ export function MoodboardView({
                   </div>
                   <div className="shrink-0 text-left sm:text-right">
                     <p className="text-[10px] font-medium uppercase tracking-[0.08em] text-[#8A7152]">
-                      Estimated Elements
+                      Estimated Prices · Total
                     </p>
                     <p className="mt-0.5 font-mono text-2xl font-medium tabular-nums text-[#1C1B19] dark:text-[#F2EFE9]">
-                      ${totalEstimated.toLocaleString()}
+                      {formatInr(totalEstimatedInr)}
                     </p>
+                    {maxBudgetInr ? (
+                      <p
+                        className={`text-[11px] font-medium ${
+                          isOverBudget
+                            ? 'text-[#9F3A26] dark:text-[#E88D7B]'
+                            : 'text-[#4D6346] dark:text-[#96BA8B]'
+                        }`}
+                      >
+                        {isOverBudget
+                          ? `Budget Exceeded by ${formatInr(totalEstimatedInr - maxBudgetInr)}`
+                          : `Within Budget · ${formatInr(maxBudgetInr - totalEstimatedInr)} left`}
+                      </p>
+                    ) : null}
                     <p className="text-[11px] text-[#5F5B53] dark:text-[#A6A096]">
                       Lighting: {LIGHTING_PRESETS.find((l) => l.id === board.suggestedLightingPreset)?.name}
                     </p>
@@ -493,7 +514,7 @@ export function MoodboardView({
                             </span>
                             {el.estimatedPriceUsd !== undefined && (
                               <span className="ml-1 font-mono text-[11px] text-[#8A7152]">
-                                ~${el.estimatedPriceUsd.toLocaleString()}
+                                Est. {formatInr(usdToInr(el.estimatedPriceUsd))}
                               </span>
                             )}
                           </div>
@@ -527,7 +548,7 @@ export function MoodboardView({
                     ))}
                   </ul>
                   <p className="mt-4 text-[11px] text-[#8E887E]">
-                    Prices shown are estimated studio reference values. Elements marked &ldquo;In Library&rdquo; apply directly inside the 3D Studio.
+                    All prices shown are <strong>Estimated Prices</strong> in INR (₹)—not verified market prices. Elements marked &ldquo;In Library&rdquo; apply directly inside the 3D Studio.
                   </p>
                 </div>
               )}
@@ -603,7 +624,7 @@ export function MoodboardView({
                       </p>
                       {opt.estimatedPriceUsd !== undefined && (
                         <p className="mt-1 font-mono text-[10px] text-[#8A7152]">
-                          Est. ${opt.estimatedPriceUsd.toLocaleString()}
+                          Est. {formatInr(usdToInr(opt.estimatedPriceUsd))}
                         </p>
                       )}
                     </div>

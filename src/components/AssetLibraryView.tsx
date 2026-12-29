@@ -5,6 +5,7 @@ import {
   LIBRARY_CATEGORIES,
   assetMatchesLibraryCategory,
 } from '../lib/catalog';
+import { formatInr, usdToInr } from '../lib/currency';
 import { formatDimension } from '../lib/sceneLogic';
 import type {
   AssetCatalogItem,
@@ -232,7 +233,7 @@ export function AssetLibraryView({ unit, onPlaceAsset }: AssetLibraryViewProps) 
                       {formatDimension(asset.dimensions.height, unit)}
                     </span>
                     <span className="shrink-0 font-mono font-medium tabular-nums">
-                      ${asset.priceUsd.toLocaleString()}
+                      Est. {formatInr(usdToInr(asset.priceUsd))}
                     </span>
                   </div>
 

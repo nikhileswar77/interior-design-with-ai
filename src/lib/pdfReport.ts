@@ -5,6 +5,12 @@ import {
   LIGHTING_PRESETS,
   WALL_PALETTE,
 } from './catalog';
+import {
+  formatInrNumber,
+  getBudgetStatusLabel,
+  getItemUnitPriceInr,
+  hasCustomItemPrice,
+} from './currency';
 import { PBR_MATERIAL_PRESETS } from '../three/pbrMaterials';
 import { formatArea, formatDimension } from './sceneLogic';
 import {
@@ -384,7 +390,7 @@ export function generateDesignReportPdf(input: PdfReportInput): string {
     doc.text(`Dimensions: ${formatDimension(scene.dimensions.width, unit)} × ${formatDimension(scene.dimensions.length, unit)} × ${formatDimension(scene.dimensions.height, unit)}`, sx, 199);
     doc.text(`Floor area: ${formatArea(areaSqm, unit)}`, sx, 206);
     doc.text(`Placed items: ${scene.items.filter((i) => !i.hidden).length} editable 3D assets`, sx, 213);
-    doc.text(`Estimated budget: $${budget.totalUsd.toLocaleString()} (USD)*`, sx, 220);
+    doc.text(`Estimated budget: INR ${formatInrNumber(budget.totalInr)}*`, sx, 220);
     doc.text(`Lighting: ${presetInfo.name}`, sx, 227);
   } else {
     // 4-tile executive summary grid
@@ -393,7 +399,7 @@ export function generateDesignReportPdf(input: PdfReportInput): string {
       { lbl: 'DIMENSIONS', val: `${formatDimension(scene.dimensions.width, unit)} × ${formatDimension(scene.dimensions.length, unit)}` },
       { lbl: 'CEILING HEIGHT', val: formatDimension(scene.dimensions.height, unit) },
       { lbl: 'LIGHTING PRESET', val: presetInfo.name },
-      { lbl: 'EST. BUDGET (USD)*', val: `$${budget.totalUsd.toLocaleString()}` },
+      { lbl: 'EST. BUDGET (INR)*', val: `INR ${formatInrNumber(budget.totalInr)}` },
     ];
     tiles.forEach((t, idx) => {
       const tx = 16 + idx * (tileW + 3);
@@ -606,7 +612,7 @@ export function generateDesignReportPdf(input: PdfReportInput): string {
     doc.text('FINISH', 78, headerY + 5.3);
     doc.text('DIMENSIONS (W×D×H)', 110, headerY + 5.3);
     doc.text('SOURCE', 152, headerY + 5.3);
-    doc.text('USD', pw - 19, headerY + 5.3, { align: 'right' });
+    doc.text('EST. INR', pw - 19, headerY + 5.3, { align: 'right' });
     return headerY + 8;
   };
 
@@ -631,11 +637,8 @@ export function generateDesignReportPdf(input: PdfReportInput): string {
       doc.setFillColor(249, 247, 243);
       doc.rect(16, rowY, contentW, 7.8, 'F');
     }
-    const hasCustom =
-      typeof item.customPriceUsd === 'number' &&
-      Number.isFinite(item.customPriceUsd) &&
-      item.customPriceUsd >= 0;
-    const price = hasCustom ? item.customPriceUsd! : item.priceUsd;
+    const hasCustom = hasCustomItemPrice(item);
+    const priceInr = getItemUnitPriceInr(item);
     const dims = `${formatDimension(item.dimensions.width * item.scale, unit)} × ${formatDimension(item.dimensions.depth * item.scale, unit)} × ${formatDimension(item.dimensions.height * item.scale, unit)}`;
     const matType = item.materialOverride?.materialType;
     const finishLabel =
@@ -657,7 +660,7 @@ export function generateDesignReportPdf(input: PdfReportInput): string {
     doc.text(hasCustom ? 'User-entered' : 'Estimated', 152, rowY + 5.2);
     doc.setFont('courier', 'normal');
     doc.setTextColor(28, 27, 25);
-    doc.text(`$${Math.round(price).toLocaleString()}`, pw - 19, rowY + 5.2, { align: 'right' });
+    doc.text(`INR ${formatInrNumber(priceInr)}`, pw - 19, rowY + 5.2, { align: 'right' });
     rowOnPage += 1;
   });
 
@@ -670,17 +673,26 @@ export function generateDesignReportPdf(input: PdfReportInput): string {
     y = drawSectionHeading(doc, 'Schedule & Costing', 'Estimated Budget Summary', 20);
   }
 
-  // Budget Summary Box
-  const sumW = 92;
+  // Budget Summary Box (INR)
+  const sumW = 104;
   const sumX = pw - 16 - sumW;
   const sumRows: [string, string][] = [
-    ['Furniture', `$${budget.furnitureUsd.toLocaleString()}`],
-    ['Lighting Fixtures', `$${budget.lightingUsd.toLocaleString()}`],
-    [`Flooring (${formatArea(areaSqm, unit)})`, `$${budget.flooringUsd.toLocaleString()}`],
-    ['Wall Finishes', `$${budget.wallFinishUsd.toLocaleString()}`],
+    ['Furniture & Decor', `INR ${formatInrNumber(budget.furnitureInr)}`],
+    ['Lighting Fixtures', `INR ${formatInrNumber(budget.lightingInr)}`],
+    [`Flooring (${formatArea(areaSqm, unit)})`, `INR ${formatInrNumber(budget.flooringInr)}`],
+    ['Wall Finishes', `INR ${formatInrNumber(budget.wallFinishInr)}`],
   ];
-  if (budget.installationUsd > 0) {
-    sumRows.push(['Installation (12% est.)', `$${budget.installationUsd.toLocaleString()}`]);
+  if (budget.installationInr > 0) {
+    sumRows.push(['Installation (12% est.)', `INR ${formatInrNumber(budget.installationInr)}`]);
+  }
+  if (budget.targetBudgetInr !== undefined) {
+    sumRows.push(['Max Budget', `INR ${formatInrNumber(budget.targetBudgetInr)}`]);
+    sumRows.push([
+      `Status: ${getBudgetStatusLabel(budget.budgetStatus)}`,
+      budget.remainingInr !== undefined
+        ? `${budget.overBudget ? '-' : ''}INR ${formatInrNumber(Math.abs(budget.remainingInr))}`
+        : '',
+    ]);
   }
   const boxH = sumRows.length * 7.5 + 22;
   doc.setFillColor(246, 244, 240);
@@ -705,14 +717,14 @@ export function generateDesignReportPdf(input: PdfReportInput): string {
   doc.setTextColor(28, 27, 25);
   doc.text('Total Estimated', sumX + 5, totY + 3);
   doc.setFont('courier', 'bold');
-  doc.text(`$${budget.totalUsd.toLocaleString()}`, sumX + sumW - 5, totY + 3, { align: 'right' });
+  doc.text(`INR ${formatInrNumber(budget.totalInr)}`, sumX + sumW - 5, totY + 3, { align: 'right' });
 
   // Disclaimer
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.5);
   doc.setTextColor(95, 91, 83);
   const disclaimer =
-    'Disclaimer: 3D images were generated using real-time WebGL PBR rasterization with ACES Filmic tone mapping (not offline ray tracing). Prices marked "Estimated" are indicative reference values in USD and do not represent vendor quotes. Confirm all dimensions and clearances on site before fabrication or ordering.';
+    'Disclaimer: 3D images were generated using real-time WebGL PBR rasterization with ACES Filmic tone mapping (not offline ray tracing). Prices marked "Estimated" are indicative estimates in Indian Rupees (INR) calculated application-side and do not represent verified market or vendor quotes. Confirm all dimensions and clearances on site before fabrication or ordering.';
   doc.text(doc.splitTextToSize(disclaimer, contentW), 16, 254);
 
   drawFooter(doc, schedPageNum, totalPages, scene.name);

@@ -19,6 +19,7 @@ interface DashboardViewProps {
   onOpenCustomRoom: () => void;
   onOpenScan: () => void;
   onOpenPhoto?: () => void;
+  onOpenCopilot?: () => void;
   onOpenPlan: () => void;
   onOpenLibrary: () => void;
   onOpenPreferences: () => void;
@@ -39,6 +40,7 @@ export function DashboardView({
   onOpenCustomRoom,
   onOpenScan,
   onOpenPhoto,
+  onOpenCopilot,
   onOpenPlan,
   onOpenLibrary,
   onOpenPreferences,
@@ -390,6 +392,15 @@ export function DashboardView({
                 className="inline-flex items-center gap-2 border-b border-[#8A7152] py-2 text-xs font-medium text-[#8A7152] transition-colors hover:border-[#1C1B19] hover:text-[#1C1B19] dark:border-[#B59C7A] dark:text-[#B59C7A] whitespace-nowrap cursor-pointer"
               >
                 Design from Photo
+              </button>
+            )}
+            {onOpenCopilot && (
+              <button
+                type="button"
+                onClick={onOpenCopilot}
+                className="inline-flex items-center gap-2 border-b border-[#565A42] py-2 text-xs font-medium text-[#565A42] transition-colors hover:border-[#1C1B19] hover:text-[#1C1B19] dark:border-[#B59C7A] dark:text-[#B59C7A] whitespace-nowrap cursor-pointer"
+              >
+                AI Design Copilot
               </button>
             )}
           </div>

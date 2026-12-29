@@ -6,10 +6,21 @@ import {
   WALL_PALETTE,
   getAssetById,
 } from './catalog';
+import {
+  DEFAULT_CURRENCY,
+  DEFAULT_CURRENCY_SYMBOL,
+  buildBudgetSummaryJson,
+  getItemUnitPriceInr,
+  hasCustomItemPrice,
+  inrToUsd,
+  usdToInr,
+  type BudgetSummaryJson,
+} from './currency';
 import type {
   AssetCategory,
   BudgetAlternative,
   BudgetBreakdown,
+  BudgetLineItem,
   CeilingFinishId,
   DesignCommand,
   FlooringMaterialId,
@@ -844,30 +855,65 @@ const FLOOR_COST_PER_SQM: Record<FlooringMaterialId, number> = {
   microcement: 88,
 };
 
-export function computeBudgetBreakdown(
+function computeBudgetCore(
   scene: SceneDocument,
-  targetBudgetUsd?: number,
-  includeInstallation = false
+  options: {
+    targetBudgetUsd?: number;
+    targetBudgetInr?: number;
+    includeInstallation?: boolean;
+  }
 ): BudgetBreakdown {
+  const includeInstallation = Boolean(options.includeInstallation);
   let furnitureUsd = 0;
   let lightingUsd = 0;
-  const catMap = new Map<string, { amountUsd: number; count: number }>();
+  let furnitureInr = 0;
+  let lightingInr = 0;
+
+  const catMap = new Map<string, { amountUsd: number; amountInr: number; count: number }>();
+  const lineMap = new Map<string, BudgetLineItem>();
 
   for (const item of scene.items) {
-    const unitPrice =
+    const unitUsd =
       typeof item.customPriceUsd === 'number' && Number.isFinite(item.customPriceUsd) && item.customPriceUsd >= 0
         ? item.customPriceUsd
         : item.priceUsd;
+    const unitInr = getItemUnitPriceInr(item);
+    const priceType: 'estimated' | 'custom' = hasCustomItemPrice(item) ? 'custom' : 'estimated';
+
     if (item.category === 'lighting') {
-      lightingUsd += unitPrice;
+      lightingUsd += unitUsd;
+      lightingInr += unitInr;
     } else {
-      furnitureUsd += unitPrice;
+      furnitureUsd += unitUsd;
+      furnitureInr += unitInr;
     }
-    const existing = catMap.get(item.category) ?? { amountUsd: 0, count: 0 };
+
+    const existing = catMap.get(item.category) ?? { amountUsd: 0, amountInr: 0, count: 0 };
     catMap.set(item.category, {
-      amountUsd: existing.amountUsd + unitPrice,
+      amountUsd: existing.amountUsd + unitUsd,
+      amountInr: existing.amountInr + unitInr,
       count: existing.count + 1,
     });
+
+    const baseName = item.name.replace(/(\s+Copy)+$/i, '').trim() || item.name.trim();
+    const lineKey = `${baseName.toLowerCase()}|${unitInr}|${priceType}`;
+    const existingLine = lineMap.get(lineKey);
+    if (existingLine) {
+      existingLine.quantity += 1;
+      existingLine.totalPriceInr = existingLine.quantity * existingLine.unitPriceInr;
+      existingLine.itemIds.push(item.id);
+    } else {
+      lineMap.set(lineKey, {
+        key: lineKey,
+        item: baseName,
+        category: item.category,
+        quantity: 1,
+        unitPriceInr: unitInr,
+        totalPriceInr: unitInr,
+        priceType,
+        itemIds: [item.id],
+      });
+    }
   }
 
   const floorArea = scene.dimensions.width * scene.dimensions.length;
@@ -876,61 +922,140 @@ export function computeBudgetBreakdown(
   const floorUnitCost = FLOOR_COST_PER_SQM[scene.surfaces.floorMaterial] ?? 95;
   const flooringUsd = Math.round(floorArea * floorUnitCost);
   const wallFinishUsd = Math.round(wallArea * 18);
+  const flooringInr = usdToInr(flooringUsd);
+  const wallFinishInr = usdToInr(wallFinishUsd);
 
-  const subtotal = furnitureUsd + lightingUsd + flooringUsd + wallFinishUsd;
-  const installationUsd = includeInstallation ? Math.round(subtotal * 0.12) : 0;
-  const totalUsd = subtotal + installationUsd;
-  const validTarget =
-    typeof targetBudgetUsd === 'number' && Number.isFinite(targetBudgetUsd) && targetBudgetUsd > 0
-      ? Math.round(targetBudgetUsd)
-      : undefined;
-  const remainingUsd = validTarget !== undefined ? validTarget - totalUsd : undefined;
+  const subtotalUsd = furnitureUsd + lightingUsd + flooringUsd + wallFinishUsd;
+  const installationUsd = includeInstallation ? Math.round(subtotalUsd * 0.12) : 0;
+  const totalUsd = subtotalUsd + installationUsd;
+
+  const subtotalInr = furnitureInr + lightingInr + flooringInr + wallFinishInr;
+  const installationInr = includeInstallation ? Math.round(subtotalInr * 0.12) : 0;
+  const totalInr = subtotalInr + installationInr;
+
+  const validTargetInr =
+    typeof options.targetBudgetInr === 'number' && Number.isFinite(options.targetBudgetInr) && options.targetBudgetInr > 0
+      ? Math.round(options.targetBudgetInr)
+      : typeof options.targetBudgetUsd === 'number' && Number.isFinite(options.targetBudgetUsd) && options.targetBudgetUsd > 0
+        ? usdToInr(options.targetBudgetUsd)
+        : undefined;
+
+  const validTargetUsd =
+    typeof options.targetBudgetUsd === 'number' && Number.isFinite(options.targetBudgetUsd) && options.targetBudgetUsd > 0
+      ? Math.round(options.targetBudgetUsd)
+      : validTargetInr !== undefined
+        ? inrToUsd(validTargetInr)
+        : undefined;
+
+  const remainingUsd = validTargetUsd !== undefined ? validTargetUsd - totalUsd : undefined;
+  const remainingInr = validTargetInr !== undefined ? validTargetInr - totalInr : undefined;
+  const budgetStatus: BudgetBreakdown['budgetStatus'] =
+    validTargetInr === undefined
+      ? 'no_budget_set'
+      : totalInr <= validTargetInr
+        ? 'within_budget'
+        : 'budget_exceeded';
 
   const alternatives: BudgetAlternative[] = [];
   for (const item of scene.items) {
-    const effPrice =
+    const effUsd =
       typeof item.customPriceUsd === 'number' && Number.isFinite(item.customPriceUsd) && item.customPriceUsd >= 0
         ? item.customPriceUsd
         : item.priceUsd;
+    const effInr = getItemUnitPriceInr(item);
     const cheaper = ASSET_CATALOG.filter(
       (a) =>
         Boolean(a.modelId) &&
         a.category === item.category &&
         a.id !== item.assetId &&
-        a.priceUsd < effPrice
+        usdToInr(a.priceUsd) < effInr
     ).sort((a, b) => a.priceUsd - b.priceUsd)[0];
 
     if (cheaper) {
+      const sugInr = usdToInr(cheaper.priceUsd);
       alternatives.push({
         existingItemId: item.id,
         existingName: item.name,
-        existingPriceUsd: effPrice,
+        existingPriceUsd: effUsd,
+        existingPriceInr: effInr,
         suggestedAssetId: cheaper.id,
         suggestedName: cheaper.name,
         suggestedPriceUsd: cheaper.priceUsd,
-        savingsUsd: effPrice - cheaper.priceUsd,
+        suggestedPriceInr: sugInr,
+        savingsUsd: Math.max(0, effUsd - cheaper.priceUsd),
+        savingsInr: Math.max(0, effInr - sugInr),
       });
     }
   }
-  alternatives.sort((a, b) => b.savingsUsd - a.savingsUsd);
+  alternatives.sort((a, b) => b.savingsInr - a.savingsInr);
 
   const byCategory = Array.from(catMap.entries())
     .map(([category, info]) => ({ category, ...info }))
-    .sort((a, b) => b.amountUsd - a.amountUsd);
+    .sort((a, b) => b.amountInr - a.amountInr);
+
+  const lineItems = Array.from(lineMap.values()).sort((a, b) => b.totalPriceInr - a.totalPriceInr);
 
   return {
+    currency: DEFAULT_CURRENCY,
+    currencySymbol: DEFAULT_CURRENCY_SYMBOL,
     furnitureUsd,
     flooringUsd,
     wallFinishUsd,
     lightingUsd,
     installationUsd,
     totalUsd,
-    targetBudgetUsd: validTarget,
+    targetBudgetUsd: validTargetUsd,
     remainingUsd,
-    overBudget: remainingUsd !== undefined && remainingUsd < 0,
+    furnitureInr,
+    flooringInr,
+    wallFinishInr,
+    lightingInr,
+    installationInr,
+    totalInr,
+    targetBudgetInr: validTargetInr,
+    remainingInr,
+    budgetStatus,
+    overBudget: budgetStatus === 'budget_exceeded',
+    lineItems,
     byCategory,
-    alternatives: alternatives.slice(0, 4),
+    alternatives: alternatives.slice(0, 6),
   };
+}
+
+export function computeBudgetBreakdown(
+  scene: SceneDocument,
+  targetBudgetUsd?: number,
+  includeInstallation = false
+): BudgetBreakdown {
+  return computeBudgetCore(scene, { targetBudgetUsd, includeInstallation });
+}
+
+export function computeBudgetBreakdownInr(
+  scene: SceneDocument,
+  targetBudgetInr?: number,
+  includeInstallation = false
+): BudgetBreakdown {
+  return computeBudgetCore(scene, { targetBudgetInr, includeInstallation });
+}
+
+export function buildSceneBudgetJson(budget: BudgetBreakdown): BudgetSummaryJson {
+  const entries = [
+    ...budget.lineItems.map((line) => ({
+      item: line.item,
+      quantity: line.quantity,
+      price_inr: line.unitPriceInr,
+    })),
+    ...(budget.flooringInr > 0
+      ? [{ item: 'Flooring (estimated)', quantity: 1, price_inr: budget.flooringInr }]
+      : []),
+    ...(budget.wallFinishInr > 0
+      ? [{ item: 'Wall finishes (estimated)', quantity: 1, price_inr: budget.wallFinishInr }]
+      : []),
+    ...(budget.installationInr > 0
+      ? [{ item: 'Installation & labour (12% est.)', quantity: 1, price_inr: budget.installationInr }]
+      : []),
+  ];
+  return buildBudgetSummaryJson(entries, budget.targetBudgetInr ?? null);
 }
 
 /** Finds a collision-free floor position when adding new furniture to an occupied room. */

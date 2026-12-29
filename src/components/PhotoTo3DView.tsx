@@ -39,6 +39,7 @@ import {
   mergeProgressiveResult,
   preparePhotoUpload,
 } from '../lib/photoTo3d';
+import { formatInr, inrToUsd, usdToInr } from '../lib/currency';
 import { clampItemToRoom, formatArea, formatDimension } from '../lib/sceneLogic';
 import { RoomViewport, type RoomViewportHandle } from '../three/RoomViewport';
 import type {
@@ -457,10 +458,13 @@ export function PhotoTo3DView({
     userEditedIdsRef.current = new Set();
     sceneRenderStartRef.current = performance.now();
 
-    const parsedBudget = Number(budgetInput);
+    const parsedBudgetInr = Number(budgetInput);
     const payloadReq: PhotoDesignRequirements = {
       ...requirements,
-      budgetUsd: Number.isFinite(parsedBudget) && parsedBudget > 0 ? Math.round(parsedBudget) : undefined,
+      budgetUsd:
+        Number.isFinite(parsedBudgetInr) && parsedBudgetInr > 0
+          ? inrToUsd(parsedBudgetInr)
+          : undefined,
     };
 
     const generateSig = hashKeySeed(JSON.stringify({ a: analysis, r: payloadReq }));
@@ -1505,12 +1509,12 @@ export function PhotoTo3DView({
                 </select>
               </label>
               <label>
-                <span className="font-medium text-[#5F5B53] dark:text-[#A6A096]">Target budget (USD, optional)</span>
+                <span className="font-medium text-[#5F5B53] dark:text-[#A6A096]">Maximum budget (₹ INR, optional)</span>
                 <input
                   type="number"
                   min="1000"
-                  step="500"
-                  placeholder="e.g. 15000"
+                  step="5000"
+                  placeholder="e.g. 250000"
                   value={budgetInput}
                   onChange={(e) => setBudgetInput(e.target.value)}
                   className="mt-1 w-full rounded-sm border border-[#D8D1C6] bg-[#F6F4F0] px-2.5 py-2 font-mono text-xs tabular-nums text-[#1C1B19] dark:border-[#3B3730] dark:bg-[#131311] dark:text-[#F2EFE9]"
@@ -1882,7 +1886,7 @@ export function PhotoTo3DView({
                   Generated 3D furniture & decor ({result.scene.items.length})
                 </h3>
                 <span className="font-mono text-xs font-medium text-[#1C1B19] tabular-nums dark:text-[#F2EFE9]">
-                  Est. ${result.estimatedCostUsd.toLocaleString()}
+                  Est. {formatInr(result.scene.items.reduce((sum, item) => sum + usdToInr(item.priceUsd), 0))}
                 </span>
               </div>
               <div className="mt-3 overflow-x-auto">
@@ -1893,7 +1897,7 @@ export function PhotoTo3DView({
                       <th className="py-2 pr-3">Category</th>
                       <th className="py-2 pr-3">Size (W×D×H)</th>
                       <th className="py-2 pr-3">Finish</th>
-                      <th className="py-2 text-right">Est. USD</th>
+                      <th className="py-2 text-right">Est. INR (₹)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#EFECE6] dark:divide-[#2A2823]">
@@ -1918,7 +1922,7 @@ export function PhotoTo3DView({
                           </span>
                         </td>
                         <td className="py-2 text-right font-mono tabular-nums text-[#1C1B19] dark:text-[#F2EFE9]">
-                          ${item.priceUsd.toLocaleString()}
+                          {formatInr(usdToInr(item.priceUsd))}
                         </td>
                       </tr>
                     ))}
